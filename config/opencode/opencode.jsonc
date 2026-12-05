@@ -1,0 +1,15 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "shell": "/bin/zsh",
+  "providers": {
+    "alan": {
+      "name": "Alan",
+      "env": ["ALAN_API_KEY"],
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "https://alan.univ-grenoble-alpes.fr/api/v1",
+        "apiKey": "{env:ALAN_API_KEY}"
+      }
+    }
+  }
+}

@@ -1,0 +1,204 @@
+# paseo-container
+
+Run OpenCode (Alan and Mistral) and Mistral Vibe from one
+terminal. [paseo-tui](https://github.com/vadmbertr/paseo-tui) connects to
+[Paseo](https://paseo.sh) inside the container (Docker locally or Apptainer on
+HPC). The agents see the same project mounts and share a XERJ search index. You
+can use the TUI without a browser or a published port.
+
+## Start the container
+
+With Docker or Apptainer available, copy the example files from this checkout.
+
+```bash
+cp dirs.example.txt dirs.txt
+cp secrets.example.env secrets.env
+chmod 600 secrets.env
+```
+
+In `dirs.txt`, map your project directory to `/workspace`, for example
+`/home/you/projects:/workspace:rw`. Use absolute host paths and add `:ro` for
+read-only mounts. Under Docker, the container runs agents as UID 1000, so that
+user needs write access wherever you want agents to edit files. Under
+Apptainer, the container runs as your host user directly.
+
+In `secrets.env`, replace `PASEO_PASSWORD=replace_me` with your own password.
+Add the provider keys you use and remove unused placeholders.
+
+### Local (Docker)
+
+Build the image, initialize the persistent home and search volume, and open the TUI:
+
+```bash
+./build.sh build
+./pc init
+./pc
+```
+
+On an amd64 Docker host, you can use `./build.sh sync` in place of
+`./build.sh build` to pull the image published by the repository's
+[build workflow](.github/workflows/image.yml).
+
+### HPC (Apptainer)
+
+On an amd64 host with Apptainer (and no Docker), pull the published GHCR image
+into `paseo-box.sif`, initialize directories, and open the TUI:
+
+```bash
+./build.sh sync
+./pc init
+./pc
+```
+
+`build.sh` stores Apptainer temporary and cache files under `home/.apptainer`
+unless `APPTAINER_TMPDIR` or `APPTAINER_CACHEDIR` is already set. Override the
+target image path with `PC_SIF` or the OCI image with `PASEO_BOX_IMAGE`.
+
+Because Apptainer shares the host network on shared nodes, `./pc` binds Paseo
+to `127.0.0.1` on an auto-selected free port (override with `PC_PASEO_PORT`)
+and starts XERJ on three auto-selected consecutive loopback ports (override
+with `PC_XERJ_PORT`). Unix domain sockets, daemon logs, and the daemon PID file
+are kept on the node's local filesystem (`PC_RUNTIME_DIR`, defaulting to
+`${XDG_RUNTIME_DIR:-/tmp}/paseo-box-<uid>-<name>`) so sockets never hit NFS or
+Lustre. If your `home/` directory sits on a network filesystem that does not
+suit XERJ's database files, set `PC_XERJ_DIR` to a persistent local or scratch
+directory to bind into `/home/paseo/.local/share/xerj`. NVIDIA GPUs are enabled
+automatically with `--nv` when `/proc/driver/nvidia/gpus` is present (set
+`PC_GPU=0` to disable, or `PC_GPU=1` to force). Do not run two active daemons
+at the same time against the same shared `home/` from different nodes.
+
+### Sign in and open a project
+
+While the container is running, use `./pc login vibe` to set up Mistral Vibe or
+`./pc login opencode` to sign in to Mistral Studio on OpenCode.
+To use API keys from `secrets.env` without mixing quotas, set `ALAN_API_KEY`,
+`MISTRAL_VIBE_API_KEY` (written only to Vibe), and `MISTRAL_STUDIO_API_KEY`
+(imported only into OpenCode). Do not set a global `MISTRAL_API_KEY` when using
+separate Mistral keys or Vibe OIDC sign-in.
+
+In the TUI, the input box stays focused so you can type right away. Press
+**Enter** to send (**ctrl+j** or **Alt+Enter** adds a new line). If you send a
+message while a turn is still running, it waits in a queue and runs when the
+turn finishes. Press **Esc** twice to stop a running turn and return queued
+messages to your input box.
+
+Press **ctrl+p** (**ctrl+k**) to open the command palette, or type `/` in the
+input box to browse commands. Use `/new` (**ctrl+x n**) to start an
+`Orchestrator` session with the default model and reasoning level, `/sessions`
+(**ctrl+x l**) to switch sessions, and **ctrl+tab** to cycle open tabs. Use
+`/agents` (**ctrl+x a** or **Shift+Tab**) to switch between `Orchestrator`,
+`Build`, and `Plan`, `/models` (**ctrl+x m**, or **F2** for recent models) to
+switch models, `/variants` (**ctrl+t**) to change reasoning effort, and
+`/permissions` (**ctrl+x p**) to switch between `Ask` and `Full access` or
+review pending requests.
+
+Use `/cd [path]` to change the working directory, `/compact` (**ctrl+x c**) to
+summarize the conversation in place, and `/btw <question>` to ask a side
+question from the current conversation without interrupting or adding to it.
+`/terminal` (**ctrl+x t**) opens or closes the right-hand shell (pressing
+**ctrl+d** inside the shell closes it automatically), **ctrl+x b** shows or
+hides the workspace list, and **ctrl+x ↓** (**ctrl+x d**) opens the bottom
+panel for subagents, `!` shell commands, and terminals.
+
+Drag any vertical line between panels with the mouse to resize them. To choose
+the terminal shell, launch with `PASEO_TUI_TERMINAL_SHELL=bash ./pc`. Use
+`./pc --theme gruvbox-dark` (or `/themes` inside the TUI) to change themes, and
+`./pc --opaque` to fill the theme background instead of keeping terminal
+transparency.
+
+### Set up GitHub access
+
+Set `GH_EXPECTED_LOGIN` to your GitHub login and `GH_TOKEN` to a token from
+that account. Set the `GIT_AUTHOR_*` and `GIT_COMMITTER_*` values for commit
+attribution. After creating the container with those settings, open
+`./pc shell` and run `gh api --hostname github.com user --jq .login`. Paseo
+agents check that the authenticated account matches before using `gh`.
+
+## Choose how agents run
+
+paseo-tui's `/new` command and the `pc-orchestrator` profile start with the
+`router` provider and the `orchestrator` agent. By default,
+the router runs in `full-access` permissions on writable mounts; use `/permissions`
+to switch to `ask`, or **Shift+Tab** / `/agents` to switch between `Orchestrator`,
+`Build`, and `Plan`. To pick a harness directly instead of the router, choose **New session with
+options…** from the command palette (**ctrl+p**); the dialog preselects that
+harness's full-access `Orchestrator` agent and its configured model and
+reasoning level.
+
+The router tries the orchestrator candidates in
+[routes.json](config/paseo/routes.json) in order and records cooldowns for
+providers and quota pools. If the active model fails mid-turn, the router
+tries another candidate and passes along a summary of the conversation and
+any work already attempted. With `ALAN_API_KEY` set, it can send that context
+to a free Alan model for summarization. It can also assemble the handover
+locally if Alan is unavailable. Use `/compact` to summarize a session on
+demand and `/models` to switch models. Both keep you in the same TUI tab.
+
+From `./pc shell`, use `paseo-router status` to see cooldowns,
+`paseo-router doctor` to check routes against the provider catalogs, and
+`paseo-router reset [target]` to clear cooldowns. Run
+`paseo-router compact <agentId>` to compact a specific session from the shell.
+
+### Delegate by role
+
+The orchestrator handles small changes directly when that is simpler and
+delegates substantial or independent work through Paseo on its own. It
+respects any approval you require before implementation.
+
+From a Paseo-managed agent,
+`paseo-role explorer --mode plan < task.txt` starts a child for code
+discovery. Use `fixer-scoped --mode build` for a bounded change with a
+focused check, or `fixer --mode build` for broader implementation. For a
+second opinion, the route table also lists council seats such as
+`council/balanced/mistral`.
+
+`paseo-role` selects a model from the role's candidate list and returns
+the child agent ID. A parent running the `Plan` agent can only launch planning children.
+If a launch result is unclear, inspect the Paseo session before submitting
+the task again. See the [orchestrator instructions](config/paseo/orchestrator.md)
+for how roles and permissions fit together. Rebuild and recreate the
+container after editing the route table.
+
+## Search project files
+
+Run `./pc index /workspace/my-project` to index or refresh a project. With no
+path, `./pc index` indexes all of `/workspace`. To index at startup, set
+`PC_XERJ_INDEX=1` when you create the container. Ask the agent to call
+`xerj_map` before searching an unfamiliar index and to check results against
+the working tree.
+
+Existing Vibe configurations may need a manual merge to expose
+XERJ. See the [startup configuration script](config/sync) and the
+[Vibe defaults](config/vibe/config.toml).
+
+## Read emissions estimates
+
+Run `/emissions` in `paseo-tui` to open the EcoLogits report from the
+[paseo-ecologits](https://github.com/vadmbertr/paseo-ecologits) plugin. It shows
+climate (`gCO2e`), electricity (`Wh`/`kWh`), freshwater (`mL`/`L`), and abiotic
+mineral (`Sb eq`) estimates by model over the last 24 hours, 7 days, and 30
+days. The bounds come from model and hosting assumptions, and coverage depends
+on the usage data each harness reports. You can backfill past OpenCode requests
+with `paseo-ecologits-backfill`. See the
+[paseo-ecologits documentation](https://github.com/vadmbertr/paseo-ecologits)
+for details.
+
+## Stop or update the container
+
+Closing the TUI leaves Paseo running. Use `./pc stop` to stop it,
+`./pc status` to check its health, and `./pc logs` to follow its logs.
+`./pc --help` lists the remaining commands and environment settings.
+
+After rebuilding or syncing the image, or changing the mount or credential
+files, restart the container so it picks up the changes. The project mounts,
+`home/`, and XERJ data persist.
+
+```bash
+# Docker
+./pc stop && docker rm "${PC_NAME:-paseo}" && ./pc
+
+# Apptainer
+./build.sh sync && ./pc restart && ./pc
+```
+
+The [Dockerfile](Dockerfile) pins Paseo and installs the prebuilt `paseo-tui` release.

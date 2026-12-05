@@ -1,0 +1,16 @@
+# Example directory mappings for paseo-container
+# Copy this to dirs.txt and edit for your local paths
+# Format: HOST_PATH:CONTAINER_PATH[:ro|rw]
+# Lines starting with # are comments
+# Default permission is rw (read-write)
+
+# macOS example:
+# /Users/YOU/projects:/workspace:rw
+# /Users/YOU/data:/data:ro
+
+# Linux example:
+# /home/YOU/projects:/workspace:rw
+# /home/YOU/data:/data:ro
+
+# The convention is that all of your projects map to /workspace, so every
+# harness (opencode, vibe) reaches /workspace/project-a, etc.

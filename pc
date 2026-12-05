@@ -1,0 +1,566 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+BOX="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+
+IMAGE="${PC_IMAGE:-paseo-box:local}"
+SIF="${PC_SIF:-$BOX/paseo-box.sif}"
+NAME="${PC_NAME:-paseo}"
+XERJ_VOLUME="${PC_XERJ_VOLUME:-paseo-box-xerj}"
+RUNTIME=""
+
+APPTAINER_RUN_DIR="${PC_RUNTIME_DIR:-${XDG_RUNTIME_DIR:-/tmp}/paseo-box-$(id -u)-${NAME}}"
+APPTAINER_SOCK_DIR="$APPTAINER_RUN_DIR/sock"
+APPTAINER_PID_FILE="$APPTAINER_RUN_DIR/daemon.pid"
+APPTAINER_LOG_FILE="$APPTAINER_RUN_DIR/daemon.log"
+
+case "${1:-}" in
+    help|-h|--help) ;;
+    ''|--theme|--opaque|tui|init|start|stop|restart|status|logs|shell|paseo|login|index)
+        if command -v docker >/dev/null 2>&1; then
+            RUNTIME=docker
+        elif command -v apptainer >/dev/null 2>&1; then
+            RUNTIME=apptainer
+        else
+            echo "Neither Docker nor Apptainer is available." >&2
+            exit 1
+        fi
+        ;;
+    *) printf 'Unknown option or command: %s. See ./pc --help.\n' "$1" >&2; exit 2 ;;
+esac
+
+proc_start_ticks() {
+    local pid="$1" stat_line rest
+    [[ -r "/proc/$pid/stat" ]] || return 1
+    stat_line="$(<"/proc/$pid/stat")"
+    rest="${stat_line##*) }"
+    awk '{print $20}' <<<"$rest"
+}
+
+apptainer_daemon_pid() {
+    local pid saved_ticks current_ticks
+    [[ -r "$APPTAINER_PID_FILE" ]] || return 1
+    read -r pid saved_ticks <"$APPTAINER_PID_FILE" || return 1
+    [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+    kill -0 "$pid" 2>/dev/null || return 1
+    if [[ -n "${saved_ticks:-}" ]]; then
+        current_ticks="$(proc_start_ticks "$pid" 2>/dev/null || true)"
+        [[ -z "$current_ticks" || "$current_ticks" == "$saved_ticks" ]] || return 1
+    fi
+    printf '%s\n' "$pid"
+}
+
+container_state() {
+    if [[ "$RUNTIME" == docker ]]; then
+        docker inspect -f '{{.State.Status}}' "$NAME" 2>/dev/null || true
+    elif apptainer_daemon_pid >/dev/null 2>&1; then
+        echo running
+    fi
+}
+
+require_running() {
+    if [[ "$(container_state)" != "running" ]]; then
+        echo "Container '$NAME' is not running; use: ./pc start" >&2
+        exit 1
+    fi
+}
+
+require_sif() {
+    if [[ ! -f "$SIF" ]]; then
+        echo "Apptainer image '$SIF' not found; run: ./build.sh sync" >&2
+        exit 1
+    fi
+}
+
+require_paseo_password() {
+    if [[ -z "${PASEO_PASSWORD:-}" ]] && ! awk '
+        /^PASEO_PASSWORD=/ { value=substr($0,16) }
+        END { exit !(value ~ /[^[:space:]]/ && value != "replace_me") }
+    ' "$BOX/secrets.env" 2>/dev/null; then
+        echo "PASEO_PASSWORD must be set in secrets.env (or the environment)" >&2
+        exit 1
+    fi
+}
+
+collect_binds() {
+    # Bind mounts from dirs.txt (HOST_PATH:CONTAINER_PATH[:ro|rw]).
+    binds=()
+    local DIRS="${PC_DIRS:-$BOX/dirs.txt}"
+    local flag=-v
+    [[ "$RUNTIME" == apptainer ]] && flag=--bind
+    if [[ -f "$DIRS" ]]; then
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            [[ "$line" =~ ^[[:space:]]*$ ]] && continue
+            [[ "$line" =~ ^[[:space:]]*\# ]] && continue
+            [[ "$line" != *:ro && "$line" != *:rw ]] && line="$line:rw"
+            binds+=("$flag" "$line")
+        done <"$DIRS"
+    fi
+}
+
+apptainer_prepare_dirs() {
+    mkdir -p "$BOX/home" "$BOX/home/tmp" "$BOX/home/.paseo/terminal-worker/sock" \
+        "$APPTAINER_RUN_DIR" "$APPTAINER_SOCK_DIR"
+    chmod 700 "$BOX/home/tmp" "$APPTAINER_RUN_DIR" "$APPTAINER_SOCK_DIR"
+    if [[ -n "${PC_XERJ_DIR:-}" ]]; then
+        mkdir -p "$PC_XERJ_DIR" "$BOX/home/.local/share/xerj"
+    fi
+}
+
+apptainer_build_args() {
+    apptainer_args=(
+        --containall
+        --workdir "$BOX/home/tmp"
+        --home "$BOX/home:/home/paseo"
+        --bind "$APPTAINER_SOCK_DIR:/home/paseo/.paseo/terminal-worker/sock:rw"
+    )
+    if [[ -n "${PC_XERJ_DIR:-}" ]]; then
+        apptainer_args+=(--bind "$PC_XERJ_DIR:/home/paseo/.local/share/xerj:rw")
+    fi
+    collect_binds
+    apptainer_args+=(${binds[@]+"${binds[@]}"})
+
+    # GPU passthrough: auto-enable on Apptainer when NVIDIA host driver is present.
+    if [[ "${PC_GPU:-auto}" != 0 ]]; then
+        if [[ "${PC_GPU:-auto}" == 1 || -d /proc/driver/nvidia/gpus ]]; then
+            apptainer_args+=(--nv)
+        fi
+    fi
+
+    if [[ -f "$BOX/secrets.env" ]]; then
+        apptainer_args+=(--env-file "$BOX/secrets.env")
+    fi
+    apptainer_args+=(
+        --env HOME=/home/paseo
+        --env PASEO_HOME=/home/paseo/.paseo
+        --env XDG_CONFIG_HOME=/home/paseo/.config
+        --env XDG_DATA_HOME=/home/paseo/.local/share
+        --env XDG_STATE_HOME=/home/paseo/.local/state
+        --env XDG_CACHE_HOME=/home/paseo/.cache
+        --env SHELL=/bin/zsh
+    )
+}
+
+apptainer_run() {
+    local mode="$1" pwd_dir="$2"
+    shift 2
+    apptainer_prepare_dirs
+    apptainer_build_args
+    local env_prefix=()
+    if [[ -n "${PASEO_PASSWORD:-}" ]]; then
+        env_prefix+=(APPTAINERENV_PASEO_PASSWORD="$PASEO_PASSWORD")
+    fi
+    if [[ -n "${PASEO_TUI_TERMINAL_SHELL+x}" ]]; then
+        env_prefix+=(APPTAINERENV_PASEO_TUI_TERMINAL_SHELL="$PASEO_TUI_TERMINAL_SHELL")
+    fi
+    if [[ "$mode" == exec ]]; then
+        exec env ${env_prefix[@]+"${env_prefix[@]}"} apptainer exec \
+            "${apptainer_args[@]}" \
+            --pwd "$pwd_dir" \
+            --env "TERM=${TERM:-xterm-256color}" \
+            "$SIF" \
+            /usr/local/bin/paseo-docker-entrypoint "$@"
+    else
+        env ${env_prefix[@]+"${env_prefix[@]}"} apptainer exec \
+            "${apptainer_args[@]}" \
+            --pwd "$pwd_dir" \
+            --env "TERM=${TERM:-xterm-256color}" \
+            "$SIF" \
+            /usr/local/bin/paseo-docker-entrypoint "$@"
+    fi
+}
+
+# One-time host setup per machine: on Docker, the paseo daemon runs as uid 1000,
+# so persistent home/ must be owned by 1000:1000 and the XERJ named volume is
+# pre-created. On Apptainer, containers run as the host user directly.
+init() {
+    mkdir -p "$BOX/home"
+    if [[ "$RUNTIME" == docker ]]; then
+        docker run --rm --user 0 --entrypoint chown \
+            -v "$BOX/home:/home/paseo" \
+            "$IMAGE" 1000:1000 /home/paseo
+        docker volume create "$XERJ_VOLUME" >/dev/null
+    else
+        apptainer_prepare_dirs
+    fi
+    echo "Initialized. Create dirs.txt and secrets.env from the examples, then: ./pc"
+}
+
+start() {
+    if [[ "$(container_state)" == "running" ]]; then
+        echo "Container '$NAME' is already running" >&2
+        return
+    fi
+
+    if [[ "$RUNTIME" == docker ]]; then
+        if docker inspect "$NAME" >/dev/null 2>&1; then
+            docker start "$NAME"
+            return
+        fi
+
+        require_paseo_password
+        mkdir -p "$BOX/home"
+        docker volume create "$XERJ_VOLUME" >/dev/null
+        collect_binds
+
+        # Optional credentials (API keys, GH_TOKEN, git identity, PASEO_PASSWORD).
+        env_args=()
+        if [[ -f "$BOX/secrets.env" ]]; then
+            env_args+=(--env-file "$BOX/secrets.env")
+        fi
+        if [[ -n "${PASEO_PASSWORD:-}" ]]; then
+            export PASEO_PASSWORD
+            env_args+=(-e PASEO_PASSWORD)
+        fi
+
+        # GPU passthrough: request explicitly with PC_GPU=1 (NVIDIA Container
+        # Toolkit required), mirroring ocbox's local-Docker behaviour.
+        gpu_args=()
+        if [[ "${PC_GPU:-0}" == "1" ]]; then
+            gpu_args=(--gpus all)
+        fi
+
+        docker run -d --name "$NAME" \
+            --restart unless-stopped \
+            -v "$BOX/home:/home/paseo:rw" \
+            --tmpfs /home/paseo/.paseo/terminal-worker/sock:uid=1000,gid=1000,mode=0700 \
+            -v "$XERJ_VOLUME:/home/paseo/.local/share/xerj:rw" \
+            ${binds[@]+"${binds[@]}"} \
+            -w /workspace \
+            ${gpu_args[@]+"${gpu_args[@]}"} \
+            ${env_args[@]+"${env_args[@]}"} \
+            -e PASEO_LISTEN=0.0.0.0:6767 \
+            -e PASEO_WEB_UI_ENABLED=false \
+            -e PC_XERJ_INDEX="${PC_XERJ_INDEX:-0}" \
+            -e PC_XERJ_PREFIX="${PC_XERJ_PREFIX:-ax}" \
+            "$IMAGE"
+        return
+    fi
+
+    require_sif
+    require_paseo_password
+    local paseo_port="${PC_PASEO_PORT:-auto}"
+    if [[ "$paseo_port" != auto ]] && ! { [[ "$paseo_port" =~ ^[0-9]+$ ]] && ((paseo_port >= 1024 && paseo_port <= 65535)); }; then
+        echo "Invalid PC_PASEO_PORT: $paseo_port (expected 'auto' or 1024..65535)" >&2
+        exit 1
+    fi
+    local xerj_port="${PC_XERJ_PORT:-auto}"
+    if [[ "$xerj_port" != auto ]] && ! { [[ "$xerj_port" =~ ^[0-9]+$ ]] && ((xerj_port >= 1024 && xerj_port <= 65533)); }; then
+        echo "Invalid PC_XERJ_PORT: $xerj_port (expected 'auto' or 1024..65533)" >&2
+        exit 1
+    fi
+    apptainer_prepare_dirs
+    apptainer_build_args
+
+    (
+        umask 077
+        if [[ -n "${PASEO_PASSWORD:-}" ]]; then
+            export APPTAINERENV_PASEO_PASSWORD="$PASEO_PASSWORD"
+        fi
+        launch_cmd=(
+            apptainer exec
+            "${apptainer_args[@]}"
+            --pwd /workspace
+            --env "PASEO_LISTEN=127.0.0.1:${paseo_port}"
+            --env PASEO_WEB_UI_ENABLED=false
+            --env "PC_XERJ_PORT=${xerj_port}"
+            --env "PC_XERJ_INDEX=${PC_XERJ_INDEX:-0}"
+            --env "PC_XERJ_PREFIX=${PC_XERJ_PREFIX:-ax}"
+            "$SIF"
+            /usr/local/bin/paseo-box-entry
+        )
+        if command -v setsid >/dev/null 2>&1; then
+            setsid "${launch_cmd[@]}" >>"$APPTAINER_LOG_FILE" 2>&1 </dev/null &
+        else
+            nohup "${launch_cmd[@]}" >>"$APPTAINER_LOG_FILE" 2>&1 </dev/null &
+        fi
+        pid=$!
+        ticks="$(proc_start_ticks "$pid" 2>/dev/null || true)"
+        printf '%s %s\n' "$pid" "$ticks" >"$APPTAINER_PID_FILE"
+    )
+}
+
+stop_apptainer() {
+    local pid i
+    pid="$(apptainer_daemon_pid || true)"
+    if [[ -z "$pid" ]]; then
+        rm -f "$APPTAINER_PID_FILE"
+        echo "Container '$NAME' is not running" >&2
+        return 1
+    fi
+    kill -TERM -- "-$pid" 2>/dev/null || true
+    kill -TERM "$pid" 2>/dev/null || true
+    for ((i=0; i<30; i++)); do
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.5
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+        kill -KILL -- "-$pid" 2>/dev/null || true
+        kill -KILL "$pid" 2>/dev/null || true
+    fi
+    rm -f "$APPTAINER_PID_FILE"
+}
+
+refresh_providers() {
+    local mode="$1" provider="${2:-}"
+    local script='
+import { connectLocalPaseoClient } from "/opt/paseo-box/router-plugin/server/daemon-client.mjs";
+const provider = process.argv[1];
+const { client } = await connectLocalPaseoClient();
+try {
+  await client.refreshProvidersSnapshot(provider ? { providers: [provider] } : {});
+} finally {
+  await client.close();
+}
+'
+    local cmd=(node --input-type=module -e "$script")
+    [[ -n "$provider" ]] && cmd+=(-- "$provider")
+    if [[ "$RUNTIME" == docker ]]; then
+        if [[ "$mode" == bg ]]; then
+            docker exec -d --user paseo "$NAME" "${cmd[@]}" >/dev/null 2>&1 || true
+        else
+            docker exec --user paseo "$NAME" "${cmd[@]}" >/dev/null 2>&1 \
+                || printf 'Warning: could not refresh Paseo models for %s\n' "${provider:-all providers}" >&2
+        fi
+    else
+        require_sif
+        if [[ "$mode" == bg ]]; then
+            apptainer_run call /workspace "${cmd[@]}" >/dev/null 2>&1 </dev/null &
+        else
+            apptainer_run call /workspace "${cmd[@]}" >/dev/null 2>&1 \
+                || printf 'Warning: could not refresh Paseo models for %s\n' "${provider:-all providers}" >&2
+        fi
+    fi
+}
+
+tui() {
+    local launch=/usr/local/bin/paseo-box-tui
+    if [[ "${1:-}" == tui ]]; then
+        shift
+    fi
+    if [[ ! -t 0 || ! -t 1 ]]; then
+        echo "The TUI needs an interactive terminal." >&2
+        exit 1
+    fi
+    local was_running=1
+    if [[ "$(container_state)" != running ]]; then
+        was_running=0
+        start
+    fi
+
+    if [[ "$RUNTIME" == docker ]]; then
+        local health i
+        for ((i=0; i<120; i++)); do
+            health="$(docker inspect -f '{{.State.Status}} {{.State.Health.Status}}' "$NAME")"
+            case "$health" in
+                'running healthy')
+                    if ! docker exec --user paseo "$NAME" test -x "$launch"; then
+                        printf 'Container %s is missing %s. Rebuild the image and replace the container:\n' "$NAME" "$launch" >&2
+                        printf '  ./build.sh build && ./pc stop && docker rm %q && ./pc\n' "$NAME" >&2
+                        exit 1
+                    fi
+                    if ! docker exec --user paseo "$NAME" \
+                        paseo --host 127.0.0.1:6767 ls --quiet >/dev/null 2>&1; then
+                        sleep 1
+                        continue
+                    fi
+                    if ((was_running)); then
+                        refresh_providers bg
+                    fi
+                    exec docker exec -it -e TERM="${TERM:-xterm-256color}" -e PASEO_TUI_TERMINAL_SHELL \
+                        --user paseo -w "${PC_CWD:-/workspace}" \
+                        "$NAME" "$launch" "$@"
+                    ;;
+                'running starting') sleep 1 ;;
+                *) break ;;
+            esac
+        done
+        echo "Paseo did not become ready ($health); check ./pc logs" >&2
+        exit 1
+    fi
+
+    require_sif
+    local i
+    for ((i=0; i<120; i++)); do
+        if ! apptainer_daemon_pid >/dev/null 2>&1; then
+            echo "Paseo exited during startup; check ./pc logs" >&2
+            exit 1
+        fi
+        if [[ -s "$BOX/home/.paseo/paseo.pid" ]] &&
+            apptainer_run call /workspace paseo --home /home/paseo/.paseo ls --quiet >/dev/null 2>&1; then
+            if ! apptainer_run call /workspace test -x "$launch"; then
+                printf 'Image %s is missing %s. Pull an updated image and restart:\n' "$SIF" "$launch" >&2
+                printf '  ./build.sh sync && ./pc restart && ./pc\n' >&2
+                exit 1
+            fi
+            if ((was_running)); then
+                refresh_providers bg
+            fi
+            apptainer_run exec "${PC_CWD:-/workspace}" "$launch" "$@"
+        fi
+        sleep 1
+    done
+    echo "Paseo did not become ready; check ./pc logs" >&2
+    exit 1
+}
+
+case "${1:-}" in
+    ''|--theme|--opaque) tui "$@" ;;
+    tui) tui "$@" ;;
+    init)
+        init
+        ;;
+    start)
+        start
+        echo "Paseo started. Open the TUI with ./pc."
+        ;;
+    stop)
+        if [[ "$RUNTIME" == docker ]]; then
+            docker stop "$NAME" >/dev/null \
+                && echo "Stopped (container kept; ./pc start resumes it)"
+        else
+            stop_apptainer && echo "Stopped"
+        fi
+        ;;
+    restart)
+        if [[ "$RUNTIME" == docker ]]; then
+            if [[ "$(container_state)" == "running" ]]; then
+                docker restart "$NAME" >/dev/null
+            else
+                start
+            fi
+        else
+            if [[ "$(container_state)" == "running" ]]; then
+                stop_apptainer
+            fi
+            start
+        fi
+        echo "Paseo started. Open the TUI with ./pc."
+        ;;
+    status)
+        if [[ "$RUNTIME" == docker ]]; then
+            docker inspect -f 'Status: {{.State.Status}}  Health: {{.State.Health.Status}}' "$NAME" 2>/dev/null \
+                || echo "Container '$NAME' does not exist"
+        else
+            if pid="$(apptainer_daemon_pid)"; then
+                listen=""
+                if [[ -r "$BOX/home/.paseo/paseo.pid" ]]; then
+                    listen="$(sed -n 's/.*"listen":"\([^"]*\)".*/\1/p' "$BOX/home/.paseo/paseo.pid" 2>/dev/null || true)"
+                fi
+                printf 'Status: running  PID: %s%s\n' "$pid" "${listen:+  Listen: $listen}"
+            else
+                echo "Status: stopped (Apptainer '$NAME')"
+            fi
+        fi
+        ;;
+    logs)
+        if [[ "$RUNTIME" == docker ]]; then
+            require_running
+            docker logs -f "$NAME"
+        else
+            if [[ ! -f "$APPTAINER_LOG_FILE" ]]; then
+                echo "No logs found at $APPTAINER_LOG_FILE; start Paseo first." >&2
+                exit 1
+            fi
+            if [[ "$(container_state)" == "running" ]]; then
+                tail -n 100 -f "$APPTAINER_LOG_FILE"
+            else
+                tail -n 100 "$APPTAINER_LOG_FILE"
+            fi
+        fi
+        ;;
+    shell)
+        require_running
+        if [[ "$RUNTIME" == docker ]]; then
+            docker exec -it -e TERM="${TERM:-xterm-256color}" \
+                --user paseo -w /workspace "$NAME" zsh
+        else
+            require_sif
+            apptainer_run exec /workspace zsh
+        fi
+        ;;
+    paseo)
+        shift
+        if (($# == 0)); then set -- --help; fi
+        require_running
+        if [[ "$RUNTIME" == docker ]]; then
+            tty=(-i)
+            if [[ -t 0 && -t 1 ]]; then tty+=(-t); fi
+            exec docker exec "${tty[@]}" --user paseo -w "${PC_CWD:-/workspace}" \
+                "$NAME" paseo --home /home/paseo/.paseo "$@"
+        else
+            require_sif
+            apptainer_run exec "${PC_CWD:-/workspace}" paseo --home /home/paseo/.paseo "$@"
+        fi
+        ;;
+    login)
+        # Interactive harness authentication; credentials persist under /home/paseo.
+        case "${2:-}" in
+            opencode) login_cmd=(opencode auth login); login_provider=opencode ;;
+            vibe) login_cmd=(vibe-acp --setup); login_provider=vibe ;;
+            '') echo "Usage: ./pc login opencode|vibe" >&2; exit 1 ;;
+            *) echo "Unknown harness '$2' (options: opencode, vibe)" >&2; exit 1 ;;
+        esac
+        require_running
+        if [[ "$RUNTIME" == docker ]]; then
+            docker exec -it -e TERM="${TERM:-xterm-256color}" --user paseo "$NAME" "${login_cmd[@]}"
+        else
+            require_sif
+            apptainer_run call /workspace "${login_cmd[@]}"
+        fi
+        refresh_providers fg "$login_provider"
+        ;;
+    index)
+        # On-demand XERJ indexing (default: all of /workspace).
+        require_running
+        status=0
+        if [[ "$RUNTIME" == docker ]]; then
+            docker exec --user paseo "$NAME" /usr/local/bin/pc-xerj \
+                autoindex "${2:-/workspace}" --prefix "${3:-${PC_XERJ_PREFIX:-ax}}" || status=$?
+        else
+            require_sif
+            apptainer_run call /workspace /usr/local/bin/pc-xerj \
+                autoindex "${2:-/workspace}" --prefix "${3:-${PC_XERJ_PREFIX:-ax}}" || status=$?
+        fi
+        # XERJ uses exit 3 for successful indexing with skipped/junk files.
+        if [[ "$status" -ne 0 && "$status" -ne 3 ]]; then
+            echo "XERJ autoindex failed with status $status" >&2
+            exit "$status"
+        fi
+        ;;
+    help|-h|--help)
+        cat <<'EOF'
+Usage: ./pc [--theme NAME] [--opaque]
+       ./pc tui [TUI OPTIONS]
+       ./pc <management command>
+
+With no arguments or with 'tui', start Paseo if needed and open paseo-tui.
+Uses Docker when available, or Apptainer on HPC hosts.
+
+Management commands:
+  init      One-time host setup (Docker: chown home/ to uid 1000 and create
+            the XERJ volume; Apptainer: prepare home/ and local socket dirs)
+  start     Create (or resume) the paseo daemon
+  stop      Stop the daemon (Docker keeps the container; start resumes it)
+  restart   Restart the daemon
+  status    Daemon status and health
+  logs      Follow daemon logs
+  shell     Interactive zsh in /workspace
+  paseo     Run a Paseo administration or diagnostic command
+  login     Interactive harness login: ./pc login opencode|vibe
+  index     XERJ autoindex: ./pc index [PATH] [PREFIX]
+
+Environment: PC_IMAGE (Docker), PC_SIF (Apptainer, default ./paseo-box.sif),
+PC_NAME, PC_CWD (working directory inside the container), PC_GPU (Docker: 1;
+Apptainer: auto|1|0), PC_DIRS, PC_XERJ_INDEX=1, PC_XERJ_PREFIX,
+PC_XERJ_VOLUME (Docker), PC_XERJ_DIR (Apptainer bind for XERJ data),
+PC_PASEO_PORT (Apptainer, default auto), PC_XERJ_PORT (Apptainer, default
+auto), PC_RUNTIME_DIR (Apptainer local sockets/logs/PID dir).
+First start requires PASEO_PASSWORD in secrets.env. No browser or published
+port is needed.
+After editing secrets.env or dirs.txt:
+  Docker:    ./pc stop && docker rm paseo && ./pc start
+  Apptainer: ./pc restart
+EOF
+        ;;
+esac

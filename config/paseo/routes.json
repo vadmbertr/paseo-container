@@ -1,0 +1,172 @@
+{
+  "router": {
+    "defaultRole": "orchestrator",
+    "defaultMode": "orchestrator",
+    "compactorCandidates": [
+      "alan/DeepSeek-V4.1-Flash",
+      "alan/mimo-v26-flash-mopd",
+      "alan/gpt-oss-120b",
+      "alan/mistral-small-4-119b",
+      "alan/ILAAS/.mistral-medium-latest",
+      "alan/gemma-4-31b",
+      "alan/qwen-3.8-27b",
+      "alan/mellum2.1-12b-instruct",
+      "alan/*"
+    ],
+    "recovery": {
+      "immediate": true,
+      "compactWithAlan": true,
+      "catalogTimeoutMs": 15000,
+      "stallTimeoutMs": 300000
+    }
+  },
+  "quotaPools": {
+    "vibe": [
+      { "provider": "vibe" }
+    ],
+    "opencode-mistral": [
+      { "provider": "opencode", "modelPrefix": "mistral/" }
+    ],
+    "opencode-alan": [
+      { "provider": "opencode", "modelPrefix": "alan/" }
+    ]
+  },
+  "councillorPromptFile": "roles/councillor.md",
+  "roles": {
+    "orchestrator": {
+      "description": "Plan and coordinate scoped work.",
+      "promptFile": "roles/orchestrator.md",
+      "candidates": [
+        {"provider":"vibe","model":"zai-glm-5-3","thinking":"high"},
+        {"provider":"opencode","model":"mistral/zai-glm-5-3"},
+        {"provider":"opencode","model":"alan/DeepSeek-V4.1-Flash"},
+        {"provider":"opencode","model":"alan/mimo-v26-flash-mopd"},
+        {"provider":"opencode","model":"alan/gpt-oss-120b"},
+        {"provider":"opencode","model":"alan/mistral-small-4-119b"},
+        {"provider":"opencode","model":"alan/ILAAS/.mistral-medium-latest"},
+        {"provider":"opencode","model":"alan/gemma-4-31b"},
+        {"provider":"opencode","model":"alan/qwen-3.8-27b"},
+        {"provider":"opencode","model":"alan/mellum2.1-12b-instruct"},
+        {"provider":"opencode","model":"alan/*"}
+      ]
+    },
+    "oracle": {
+      "description": "Independent architecture and debugging advice.",
+      "promptFile": "roles/oracle.md",
+      "candidates": [
+        {"provider":"vibe","model":"zai-glm-5-3","thinking":"max"},
+        {"provider":"opencode","model":"mistral/zai-glm-5-3"},
+        {"provider":"opencode","model":"alan/DeepSeek-V4.1-Flash"},
+        {"provider":"opencode","model":"alan/mimo-v26-flash-mopd"},
+        {"provider":"opencode","model":"alan/gpt-oss-120b"},
+        {"provider":"opencode","model":"alan/mistral-small-4-119b"},
+        {"provider":"opencode","model":"alan/ILAAS/.mistral-medium-latest"},
+        {"provider":"opencode","model":"alan/gemma-4-31b"},
+        {"provider":"opencode","model":"alan/qwen-3.8-27b"},
+        {"provider":"opencode","model":"alan/mellum2.1-12b-instruct"},
+        {"provider":"opencode","model":"alan/*"}
+      ]
+    },
+    "explorer": {
+      "description": "Read-only code discovery and local research.",
+      "promptFile": "roles/explorer.md",
+      "candidates": [
+        {"provider":"opencode","model":"alan/DeepSeek-V4.1-Flash"},
+        {"provider":"opencode","model":"alan/mimo-v26-flash-mopd"},
+        {"provider":"opencode","model":"alan/gpt-oss-120b"},
+        {"provider":"opencode","model":"alan/mistral-small-4-119b"},
+        {"provider":"opencode","model":"alan/ILAAS/.mistral-medium-latest"},
+        {"provider":"opencode","model":"alan/gemma-4-31b"},
+        {"provider":"opencode","model":"alan/qwen-3.8-27b"},
+        {"provider":"opencode","model":"alan/mellum2.1-12b-instruct"},
+        {"provider":"opencode","model":"alan/*"},
+        {"provider":"vibe","model":"mistral-large-4-0"},
+        {"provider":"opencode","model":"mistral/mistral-large-4"}
+      ]
+    },
+    "librarian": {
+      "description": "Find upstream documentation and implementation precedents.",
+      "promptFile": "roles/librarian.md",
+      "candidates": [
+        {"provider":"opencode","model":"alan/DeepSeek-V4.1-Flash"},
+        {"provider":"opencode","model":"alan/mimo-v26-flash-mopd"},
+        {"provider":"opencode","model":"alan/gpt-oss-120b"},
+        {"provider":"opencode","model":"alan/mistral-small-4-119b"},
+        {"provider":"opencode","model":"alan/ILAAS/.mistral-medium-latest"},
+        {"provider":"opencode","model":"alan/gemma-4-31b"},
+        {"provider":"opencode","model":"alan/qwen-3.8-27b"},
+        {"provider":"opencode","model":"alan/mellum2.1-12b-instruct"},
+        {"provider":"opencode","model":"alan/*"},
+        {"provider":"vibe","model":"mistral-large-4-0"},
+        {"provider":"opencode","model":"mistral/mistral-large-4"}
+      ]
+    },
+    "designer": {
+      "description": "Design interfaces and workflows.",
+      "promptFile": "roles/designer.md",
+      "candidates": [
+        {"provider":"vibe","model":"zai-glm-5-3","thinking":"high"},
+        {"provider":"opencode","model":"mistral/zai-glm-5-3"}
+      ]
+    },
+    "fixer-scoped": {
+      "description": "Implement a bounded change with a focused check.",
+      "promptFile": "roles/fixer-scoped.md",
+      "candidates": [
+        {"provider":"vibe","model":"zai-glm-5-3-flash","thinking":"high"},
+        {"provider":"vibe","model":"zai-glm-5-3-flash-vibe-free","thinking":"high"},
+        {"provider":"opencode","model":"mistral/zai-glm-5-3-flash"}
+      ]
+    },
+    "fixer": {
+      "description": "Implement substantial changes and verify them.",
+      "promptFile": "roles/fixer.md",
+      "candidates": [
+        {"provider":"vibe","model":"zai-glm-5-3","thinking":"high"},
+        {"provider":"opencode","model":"mistral/zai-glm-5-3"}
+      ]
+    },
+    "observer": {
+      "description": "Analyze screenshots and other visual material.",
+      "promptFile": "roles/observer.md",
+      "candidates": [
+        {"provider":"vibe","model":"mistral-large-4-0","thinking":"high"},
+        {"provider":"opencode","model":"mistral/mistral-large-4"},
+        {"provider":"opencode","model":"alan/mistral-small-4-119b"},
+        {"provider":"opencode","model":"alan/gemma-4-31b"},
+        {"provider":"opencode","model":"alan/qwen-3.8-27b"}
+      ]
+    },
+    "council": {
+      "description": "Coordinate independent opinions and synthesize them.",
+      "promptFile": "roles/council.md",
+      "candidates": [
+        {"provider":"vibe","model":"zai-glm-5-3","thinking":"high"},
+        {"provider":"opencode","model":"mistral/zai-glm-5-3"},
+        {"provider":"vibe","model":"mistral-large-4-0","thinking":"high"},
+        {"provider":"opencode","model":"mistral/mistral-large-4"},
+        {"provider":"opencode","model":"alan/DeepSeek-V4.1-Flash"},
+        {"provider":"opencode","model":"alan/gpt-oss-120b"}
+      ]
+    }
+  },
+  "council": {
+    "balanced": {
+      "glm": [
+        {"provider":"vibe","model":"zai-glm-5-3","thinking":"high"},
+        {"provider":"opencode","model":"mistral/zai-glm-5-3"}
+      ],
+      "mistral": [
+        {"provider":"vibe","model":"mistral-large-4-0","thinking":"high"},
+        {"provider":"opencode","model":"mistral/mistral-large-4"},
+        {"provider":"opencode","model":"mistral/mistral-large-latest"}
+      ],
+      "alan": [
+        {"provider":"opencode","model":"alan/DeepSeek-V4.1-Flash"},
+        {"provider":"opencode","model":"alan/gpt-oss-120b"},
+        {"provider":"vibe","model":"deepseek-v4-1-flash-1017","thinking":"high"},
+        {"provider":"opencode","model":"mistral/deepseek-v4-1-flash-1017"}
+      ]
+    }
+  }
+}

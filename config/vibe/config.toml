@@ -1,0 +1,10 @@
+# managed by paseo-container
+enable_subagents = false
+enable_telemetry = false
+enable_update_checks = false
+
+[[mcp_servers]]
+name = "xerj"
+transport = "stdio"
+command = "/usr/local/bin/pc-xerj"
+args = ["mcp"]

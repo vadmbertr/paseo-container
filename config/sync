@@ -1,0 +1,139 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+src="$(cd "$(dirname "$0")" && pwd)"
+oc="$XDG_CONFIG_HOME/opencode"
+vibe="${VIBE_HOME:-$HOME/.vibe}"
+mkdir -p "$oc/agents" "$oc/skills" "$vibe" "$HOME/.agents/skills"
+
+# Seed harness defaults without replacing existing user files.
+if [[ ! -e "$oc/opencode.json" && ! -e "$oc/opencode.jsonc" ]]; then
+    cp "$src/opencode/opencode.jsonc" "$oc/"
+fi
+# The Orchestrator agent is box-managed: refresh it unless the user edited it.
+if [[ ! -L "$oc/agents/orchestrator.md" ]] && cmp -s "$oc/agents/orchestrator.md" <(cat <<'EOF'
+---
+description: Coordinates planning and implementation through Paseo.
+mode: primary
+---
+
+Read `/opt/paseo-box-config/paseo/orchestrator.md` and follow its instructions for this session, subject to the current permission mode.
+EOF
+); then
+    cp "$src/opencode/agents/orchestrator.md" "$oc/agents/"
+fi
+cp -an "$src/opencode/agents/." "$oc/agents/"
+cp -an "$src/opencode/AGENTS.md" "$oc/"
+cp -an "$src/vibe/AGENTS.md" "$vibe/"
+
+toml_sections="^[[:space:]]*\\[|\"\"\"|'''"
+vibe_config="$vibe/config.toml"
+if ! grep -Fxq '# managed by paseo-container' "$vibe_config" 2>/dev/null; then
+    if grep -Eq "$toml_sections|^[[:space:]]*[\"']?(enable_(subagents|telemetry|update_checks)|mcp_servers)" "$vibe_config" 2>/dev/null; then
+        printf 'Merge Vibe defaults from %s into %s manually; existing config left unchanged\n' \
+            "$src/vibe/config.toml" "$vibe_config" >&2
+    else
+        { printf '\n'; cat "$src/vibe/config.toml"; } >>"$vibe_config"
+    fi
+fi
+
+old_emissions="${XDG_DATA_HOME:-$HOME/.local/share}/paseo-box/emissions"
+new_emissions="${XDG_DATA_HOME:-$HOME/.local/share}/paseo-ecologits/emissions"
+if [[ -d "$old_emissions" && ! -L "$old_emissions" && ! -e "$new_emissions" ]]; then
+    mkdir -p "$(dirname "$new_emissions")"
+    mv "$old_emissions" "$new_emissions"
+fi
+
+# Seed dedicated Mistral keys per harness so Vibe and OpenCode Studio never collide.
+if [[ -n "${MISTRAL_VIBE_API_KEY:-}" && "$MISTRAL_VIBE_API_KEY" != "replace_me" && ! -L "$vibe/.env" ]]; then
+    tmp_env="$(mktemp "${vibe}/.env.XXXXXX")"
+    if [[ -f "$vibe/.env" ]]; then
+        grep -Ev '^[[:space:]]*(export[[:space:]]+)?MISTRAL_API_KEY=' "$vibe/.env" >"$tmp_env" || true
+    fi
+    printf 'MISTRAL_API_KEY=%s\n' "$MISTRAL_VIBE_API_KEY" >>"$tmp_env"
+    chmod 600 "$tmp_env"
+    mv -f "$tmp_env" "$vibe/.env"
+fi
+
+if [[ -n "${MISTRAL_STUDIO_API_KEY:-}" && "$MISTRAL_STUDIO_API_KEY" != "replace_me" ]] && command -v opencode >/dev/null 2>&1; then
+    studio_id="mistral-studio-$(printf '%s' "$MISTRAL_STUDIO_API_KEY" | sha256sum | cut -c1-12)"
+    jq -n --arg id "$studio_id" --arg key "$MISTRAL_STUDIO_API_KEY" '[{
+        id: $id,
+        integrationID: "mistral",
+        label: "Mistral Studio",
+        active: true,
+        value: { type: "key", key: $key }
+    }]' | opencode auth import --standalone >/dev/null
+fi
+
+# Seed skills into OpenCode ($oc/skills) and Mistral Vibe (~/.agents/skills).
+for dest in "$oc/skills" "$HOME/.agents/skills"; do
+    cp -an "$src/skills/." "$dest/"
+done
+# Paseo's daemon skill installer skips ~/.config/opencode/skills; mirror its bundled
+# orchestration skills into OpenCode when present.
+paseo_bundled_skills="/usr/local/lib/node_modules/@getpaseo/server/dist/server/skills"
+if [[ -d "$paseo_bundled_skills" ]]; then
+    cp -an "$paseo_bundled_skills/." "$oc/skills/"
+fi
+
+merge() {
+    local file="$1" filter="$2" input tmp
+    shift 2
+    input=/dev/null
+    if [[ -e "$file" ]]; then
+        if [[ ! -s "$file" ]]; then
+            printf 'Cannot merge empty configuration: %s\n' "$file" >&2
+            return 1
+        fi
+        input="$file"
+    fi
+    tmp="$(mktemp "${file}.XXXXXX")"
+    if ! jq -es "$@" \
+        'if length == 0 and input_filename == "/dev/null" then {}
+         elif length == 1 and (.[0] | type == "object") then .[0]
+         else error("Expected one JSON object") end | '"$filter" \
+        "$input" >"$tmp"; then
+        rm -f "$tmp"
+        printf 'Cannot merge configuration: %s\n' "$file" >&2
+        return 1
+    fi
+    if cmp -s "$tmp" "$file"; then
+        rm "$tmp"
+    else
+        mv "$tmp" "$file"
+    fi
+}
+
+# Drop legacy static Alan model entries so the dynamic alan-models plugin owns the catalog.
+# Skip files with JSONC comments that jq cannot parse cleanly.
+for oc_cfg in "$oc/opencode.jsonc" "$oc/opencode.json"; do
+    if [[ -f "$oc_cfg" && ! -L "$oc_cfg" ]] && jq -e 'type == "object" and (.providers.alan.models | type == "object")' "$oc_cfg" >/dev/null 2>&1; then
+        merge "$oc_cfg" 'del(.providers.alan.models)'
+    fi
+done
+
+merge "$PASEO_HOME/config.json" '
+    (.daemon.agentProfiles // [] | map(.id)) as $ids |
+    ($defaults[0].daemon.appendSystemPrompt | gsub("\n\n"; "\n")) as $routing |
+    del(.plugins["paseo-box-ecologits"]) |
+    . * ($defaults[0] | del(.daemon.agentProfiles, .daemon.appendSystemPrompt, .agents)) |
+    "When the user asks for Orchestrator mode, read /opt/paseo-box-config/paseo/orchestrator.md and follow it for the session." as $orchestrator |
+    "When the user asks for Orchestrator mode, read /opt/paseo-box-config/paseo/orchestrator.md and follow it for the session, subject to the current permission mode." as $legacyOrchestrator |
+    "Use the GitHub account belonging to the user for every GitHub CLI interaction. Before using gh for GitHub work, run gh api --hostname github.com user --jq .login in the same environment and verify the result matches GH_EXPECTED_LOGIN or a login explicitly identified by the user. If authentication fails, the login is unknown, or the result differs, stop GitHub work and report what needs to be corrected. Use that verified identity for any tool that invokes gh on your behalf." as $github |
+    .daemon.appendSystemPrompt |= ((. // "") | split("\n\n") |
+        map(select(. != "" and . != $routing and . != $orchestrator and . != $legacyOrchestrator and . != $github)) |
+        [$routing, $orchestrator, $github] + . | join("\n\n")) |
+    .agents.resumeOnStartup //= $defaults[0].agents.resumeOnStartup |
+    reduce (($defaults[0].agents.providers // {}) | to_entries[]) as $provider (.;
+        if (.agents.providers // {} | has($provider.key)) then .
+        else .agents.providers[$provider.key] = $provider.value end) |
+    ($defaults[0].daemon.agentProfiles | INDEX(.id)) as $defaultProfiles |
+    .daemon.agentProfiles = (((.daemon.agentProfiles // []) | map(
+        if (.id | startswith("pc-")) and ($defaultProfiles[.id] != null) and .modeId == null and ($defaultProfiles[.id].modeId != null) then
+            .modeId = $defaultProfiles[.id].modeId
+        else . end
+    )) +
+        [$defaults[0].daemon.agentProfiles[] | select(.id as $id | $ids | index($id) | not)])
+' --slurpfile defaults "$src/paseo/defaults.json"
