@@ -1,0 +1,4 @@
+{
+  "id": "paseo-box-router",
+  "requirements": { "paseo": "0.17.4" }
+}

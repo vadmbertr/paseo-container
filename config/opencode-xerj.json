@@ -1,0 +1,19 @@
+{
+  "plugins": [
+    "file:///opt/paseo-box-config/opencode/plugins/alan-models"
+  ],
+  "policies": [
+    { "action": "tool.use", "resource": "subagent:*", "effect": "deny" },
+    { "action": "provider.use", "resource": "opencode", "effect": "deny" },
+    { "action": "integration.use", "resource": "opencode", "effect": "deny" },
+    { "action": "integration.connect", "resource": "opencode", "effect": "deny" }
+  ],
+  "mcp": {
+    "servers": {
+      "xerj": {
+        "type": "local",
+        "command": ["/usr/local/bin/pc-xerj", "mcp"]
+      }
+    }
+  }
+}

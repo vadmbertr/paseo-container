@@ -1,0 +1,20 @@
+# managed by paseo-container
+enable_subagents = false
+enable_telemetry = false
+enable_update_checks = false
+include_commit_signature = false
+
+[[mcp_servers]]
+name = "xerj"
+transport = "stdio"
+command = "/usr/local/bin/pc-xerj"
+args = ["mcp"]
+
+# Listed at startup because vibe-acp answers before the online catalog loads; keep in sync with routes.json.
+[[models]]
+name = "zai-glm-5-3"
+provider = "mistral"
+
+[[models]]
+name = "zai-glm-5-3-flash"
+provider = "mistral"

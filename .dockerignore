@@ -1,0 +1,7 @@
+.git
+home
+dirs.txt
+secrets.env
+.env*
+**/node_modules
+*.sif

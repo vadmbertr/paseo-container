@@ -1,0 +1,753 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import test from 'node:test';
+import { launchRole } from '../../router/paseo-role.mjs';
+import { runDoctor } from '../../router/paseo-router.mjs';
+import {
+  compactSessionForHandover,
+  rankAlanCompactorModels,
+  resetAlanCacheForTest,
+} from '../server/alan-compactor.mjs';
+import { ROUTER_FRONT_LABEL, ROUTER_ROLE_LABEL } from '../server/core.mjs';
+import { classifyFailure, parseRetryAfterMs } from '../server/errors.mjs';
+import { createHealthStore } from '../server/health.mjs';
+import { createRouterEngine } from '../server/provider.mjs';
+
+const REPO_ROUTES_PATH = resolve(import.meta.dirname, '../../config/paseo/routes.json');
+
+test('error classifier categorizes quota, rate-limit, auth, overflow, model-invalid, and cancel accurately', () => {
+  const now = 1_700_000_000_000;
+  assert.equal(classifyFailure({ canceled: true }).retryable, false);
+  assert.equal(classifyFailure({ message: 'maximum context length exceeded' }).kind, 'context_overflow');
+  assert.equal(classifyFailure({ message: 'maximum context length exceeded' }).scope, 'none');
+
+  const quota = classifyFailure({ message: 'RESOURCE_EXHAUSTED: quota exceeded, retry after 20m', now });
+  assert.equal(quota.kind, 'quota_exhausted');
+  assert.equal(quota.scope, 'pool');
+  assert.equal(quota.cooldownMs, 20 * 60_000);
+
+  const rl = classifyFailure({ message: 'HTTP 429 Too Many Requests; try again in 45s', now });
+  assert.equal(rl.kind, 'rate_limit');
+  assert.equal(rl.scope, 'model');
+  assert.equal(rl.cooldownMs, 45_000);
+
+  const auth = classifyFailure({ message: '401 Unauthorized: invalid_api_key' });
+  assert.equal(auth.kind, 'auth_billing');
+  assert.equal(auth.scope, 'provider');
+
+  const invalid = classifyFailure({ message: 'model_not_found: mistral-unknown does not exist' });
+  assert.equal(invalid.kind, 'model_invalid');
+  assert.equal(invalid.scope, 'model');
+
+  assert.equal(parseRetryAfterMs('retry after 90 seconds', now), 90_000);
+});
+
+test('health store isolates OpenCode Mistral quota pool from OpenCode Alan and Vibe quota pools', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'paseo-router-health-'));
+  try {
+    let clock = 1_700_000_000_000;
+    const routes = JSON.parse(await readFile(REPO_ROUTES_PATH, 'utf8'));
+    const store = createHealthStore({ filePath: join(dir, 'health.json'), now: () => clock });
+
+    await store.recordFailure(
+      routes,
+      { provider: 'opencode', model: 'mistral/mistral-large-latest' },
+      classifyFailure({ message: 'quota exhausted' }),
+    );
+
+    const siblingMistral = await store.isCandidateBlocked(routes, { provider: 'opencode', model: 'mistral/codestral-latest' });
+    assert.equal(siblingMistral.blocked, true);
+    assert.equal(siblingMistral.scopeKey, 'pool:opencode-mistral');
+
+    const alanPool = await store.isCandidateBlocked(routes, { provider: 'opencode', model: 'alan/gpt-oss-120b' });
+    assert.equal(alanPool.blocked, false);
+
+    const vibePool = await store.isCandidateBlocked(routes, { provider: 'vibe', model: 'mistral-large-4-0' });
+    assert.equal(vibePool.blocked, false);
+
+    // Persisted across fresh store instance.
+    const store2 = createHealthStore({ filePath: join(dir, 'health.json'), now: () => clock });
+    const persisted = await store2.isCandidateBlocked(routes, { provider: 'opencode', model: 'mistral/zai-glm-5-3' });
+    assert.equal(persisted.blocked, true);
+
+    // Expires cleanly after cooldown elapses.
+    clock += 16 * 60_000;
+    const afterExpiry = await store2.isCandidateBlocked(routes, { provider: 'opencode', model: 'mistral/codestral-latest' });
+    assert.equal(afterExpiry.blocked, false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('Alan compactor ranks highest-capability free models and falls back cleanly', async () => {
+  const ranked = rankAlanCompactorModels([
+    'ares-bge-m3',
+    'qwen-3.8-27b',
+    'ILAAS/.mistral-small-4-119b',
+    'mistral-small-4-119b',
+    'gpt-oss-120b',
+    'mimo-v26-flash-mopd',
+  ]);
+  assert.deepEqual(ranked.slice(0, 5), [
+    'mimo-v26-flash-mopd',
+    'gpt-oss-120b',
+    'mistral-small-4-119b',
+    'qwen-3.8-27b',
+    'ILAAS/.mistral-small-4-119b',
+  ]);
+  assert.equal(ranked.includes('ares-bge-m3'), false);
+
+  resetAlanCacheForTest();
+  const requests = [];
+  const fetchMock = async (url, init) => {
+    if (url.endsWith('/models')) {
+      return {
+        ok: true,
+        async json() {
+          return { data: [{ id: 'gpt-oss-120b' }, { id: 'mistral-small-4-119b' }] };
+        },
+      };
+    }
+    const body = JSON.parse(init.body);
+    requests.push(body.model);
+    if (body.model === 'gpt-oss-120b') {
+      return { ok: false, status: 503 };
+    }
+    return {
+      ok: true,
+      async json() {
+        return {
+          choices: [{
+            message: {
+              content: '## Session Handover (Compacted)\n### Goal & Key Decisions\nFix auth bug in src/auth.ts.\n### Completed Work\nRead src/auth.ts.\n### Interrupted Turn & Workspace State\nNone.\n### Child Agents (IDs & Status)\nchild-1 (explorer, completed)\n### Recovery Instructions\nContinue directly.',
+            },
+          }],
+        };
+      },
+    };
+  };
+
+  const result = await compactSessionForHandover({
+    routes: {},
+    failedCandidate: { provider: 'vibe', model: 'mistral-large-4-0' },
+    failureReason: '429 quota exceeded',
+    turnLedger: [{ userPrompt: 'Fix auth bug', assistantReply: 'Investigated src/auth.ts' }],
+    activeChildren: [{ id: 'child-1', role: 'explorer', status: 'idle' }],
+    pendingPrompt: 'Apply the fix now',
+    env: { ALAN_API_KEY: 'test-key' },
+    fetchImpl: fetchMock,
+  });
+
+  assert.deepEqual(requests, ['gpt-oss-120b', 'mistral-small-4-119b']);
+  assert.equal(result.compactedBy, 'alan/mistral-small-4-119b');
+  assert.match(result.text, /Session Handover \(Compacted\)/);
+  assert.match(result.text, /Apply the fix now/);
+
+  // Deterministic fallback when API key missing.
+  const fallback = await compactSessionForHandover({
+    routes: {},
+    failedCandidate: { provider: 'vibe', model: 'mistral-large-4-0' },
+    failureReason: '503 service unavailable',
+    turnLedger: [{ userPrompt: 'Step 1', assistantReply: 'Done 1' }],
+    pendingPrompt: 'Step 2',
+    env: {},
+  });
+  assert.equal(fallback.compactedBy, 'deterministic-fallback');
+  assert.match(fallback.text, /Session Handover \(Automatic Failover\)/);
+  assert.match(fallback.text, /Step 2/);
+});
+
+test('router provider exposes only orchestrator model with special router mode and immediately recovers via Alan compaction', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'paseo-router-prov-'));
+  try {
+    const routes = JSON.parse(await readFile(REPO_ROUTES_PATH, 'utf8'));
+    const healthStore = createHealthStore({ filePath: join(dir, 'health.json') });
+
+    const createdAgents = new Map();
+    const sentPrompts = [];
+    const archivedIds = [];
+    const subscribers = new Set();
+    const usageObservers = new Set();
+    const contextUsage = { contextWindowUsedTokens: 10_000, contextWindowMaxTokens: 200_000 };
+    let seq = 0;
+
+    const fakeClient = {
+      subscribe(fn) {
+        subscribers.add(fn);
+        return () => subscribers.delete(fn);
+      },
+      observeAgents(options) {
+        assert.deepEqual(options.filter.labels, {
+          [ROUTER_FRONT_LABEL]: 'front-agent',
+          [ROUTER_ROLE_LABEL]: 'orchestrator',
+        });
+        assert.equal(options.includeBackground, true);
+        let observer;
+        return {
+          ready: Promise.resolve(),
+          subscribe(value) {
+            observer = value;
+            usageObservers.add(observer);
+          },
+          async release() {
+            usageObservers.delete(observer);
+          },
+        };
+      },
+      async listProviderModels(provider) {
+        if (provider === 'vibe') {
+          return {
+            provider,
+            error: null,
+            models: [{ id: 'zai-glm-5-3', thinkingOptions: [{ id: 'high' }] }],
+          };
+        }
+        if (provider === 'opencode') {
+          return {
+            provider,
+            error: null,
+            models: [{ id: 'mistral/zai-glm-5-3' }],
+          };
+        }
+        return { provider, error: `Provider ${provider} is disabled`, models: [] };
+      },
+      async listProviderModes(provider) {
+        if (provider === 'vibe') {
+          return {
+            provider,
+            error: null,
+            modes: [{ id: 'ask' }, { id: 'accept-edits' }, { id: 'auto-approve', isUnattended: true }],
+          };
+        }
+        return { provider, error: null, modes: [{ id: 'plan' }, { id: 'build' }, { id: 'orchestrator', isUnattended: true }] };
+      },
+      async createAgent(cfg) {
+        seq += 1;
+        const id = `backing-${seq}`;
+        const agent = {
+          id,
+          provider: cfg.provider,
+          model: cfg.model,
+          currentModeId: cfg.modeId,
+          workspaceId: cfg.workspaceId,
+          cwd: cfg.cwd,
+          status: 'idle',
+          options: cfg.providerOptions,
+          labels: { ...(cfg.labels ?? {}), ...(cfg.callerAgentId ? { 'paseo.parent-agent-id': cfg.callerAgentId } : {}) },
+          background: cfg.background,
+        };
+        createdAgents.set(id, agent);
+        return agent;
+      },
+      async fetchAgent(id) {
+        return { agent: createdAgents.get(id) };
+      },
+      async archiveAgent(id) {
+        archivedIds.push(id);
+        const a = createdAgents.get(id);
+        if (a) a.archivedAt = new Date().toISOString();
+      },
+      async sendAgentMessage(agentId, text) {
+        sentPrompts.push({ agentId, text });
+        const agent = createdAgents.get(agentId);
+        const emitStream = (event) => {
+          for (const sub of subscribers) sub({ type: 'agent_stream', agentId, event });
+        };
+        queueMicrotask(() => {
+          if (agent.provider === 'vibe' && sentPrompts.length === 1) {
+            for (const observer of usageObservers) {
+              observer.update({
+                type: 'agent_update',
+                payload: { kind: 'upsert', agent: { ...agent, lastUsage: contextUsage } },
+              });
+            }
+            emitStream({ type: 'timeline', item: { id: 'm1', type: 'assistant_message', text: 'Turn 1 complete on Vibe.' } });
+            emitStream({ type: 'turn_completed' });
+          } else if (agent.provider === 'vibe' && sentPrompts.length === 2) {
+            emitStream({
+              type: 'timeline',
+              item: { id: 't1', callId: 'c1', type: 'tool_call', name: 'edit_file', status: 'completed', detail: { type: 'edit', filePath: 'src/app.ts' } },
+            });
+            emitStream({ type: 'turn_failed', error: '429 quota exceeded for vibe plan' });
+          } else if (text === 'Trigger router exhaustion') {
+            emitStream({ type: 'turn_failed', error: '429 quota exceeded for mistral plan' });
+          } else if (agent.provider === 'opencode') {
+            emitStream({ type: 'timeline', item: { id: 'm2', type: 'assistant_message', text: 'Recovered seamlessly on OpenCode Mistral.' } });
+            emitStream({ type: 'turn_completed' });
+          }
+        });
+      },
+    };
+
+    const compactedCalls = [];
+    const engine = createRouterEngine({
+      routesPath: REPO_ROUTES_PATH,
+      healthStore,
+      connectClient: async () => ({ client: fakeClient }),
+      discoverAlanFn: async () => ['gpt-oss-120b', 'mistral-small-4-119b'],
+      gitStatusFn: async () => '## main\n M src/app.ts',
+      compactFn: async (input) => {
+        compactedCalls.push(input);
+        return {
+          text: `## Session Handover (Compacted)\nPrior edit: src/app.ts\n\n### Pending User Request\n${input.pendingPrompt}`,
+          compactedBy: 'alan/gpt-oss-120b',
+          model: 'gpt-oss-120b',
+        };
+      },
+    });
+
+    const reg = engine.createRegistration();
+    const conn = await reg.connect({ versions: [1], capabilities: [] });
+    const events = [];
+    conn.onEvent((ev) => events.push(ev));
+    const routedModel = () => events.findLast((event) => event.type === 'session.metrics')
+      ?.metrics.find((metric) => metric.label === 'Orchestrator')?.value;
+
+    // 1. Check catalog: ONLY orchestrator model, OpenCode-style orchestrator/build/plan agents.
+    await conn.send({ type: 'catalog', requestId: 'cat-1' });
+    const cat = events.find((e) => e.type === 'catalog');
+    assert.deepEqual(cat.catalog.models.map((m) => m.id), ['orchestrator']);
+    assert.equal(cat.catalog.defaultModel, 'orchestrator');
+    assert.equal(cat.catalog.defaultMode, 'orchestrator');
+    assert.deepEqual(cat.catalog.modes.map((m) => m.id), ['orchestrator', 'build', 'plan']);
+
+    // 2. Open router session (legacy 'router' mode normalizes to 'orchestrator').
+    await conn.send({
+      type: 'session.open',
+      requestId: 'open-1',
+      sessionId: 'sess-1',
+      history: 'skip',
+      config: {
+        cwd: '/workspace/paseo-container',
+        env: { PASEO_AGENT_ID: 'front-agent', PASEO_WORKSPACE_ID: 'ws-1' },
+        mcpServers: {},
+        settings: {},
+        mode: 'router',
+        persist: true,
+      },
+    });
+    assert.ok(events.some((e) => e.type === 'session.ready' && e.requestId === 'open-1'));
+    assert.equal(events.findLast((e) => e.type === 'session.config').config.mode, 'orchestrator');
+    assert.deepEqual(cat.catalog.models[0].thinkingOptions.map((o) => o.id), ['low', 'high', 'max']);
+    assert.equal(routedModel(), 'vibe/zai-glm-5-3 (high)');
+
+    const waitTurnDone = () => new Promise((resolve) => {
+      const off = conn.onEvent((ev) => {
+        if (ev.type === 'session.turn' && ['completed', 'failed', 'canceled'].includes(ev.state)) {
+          off();
+          resolve(ev);
+        }
+      });
+    });
+
+    // 3. Turn 1 succeeds on Vibe.
+    const t1Done = waitTurnDone();
+    await conn.send({
+      type: 'session.prompt',
+      sessionId: 'sess-1',
+      prompt: { clientMessageId: 'msg-1', delivery: 'auto', input: { type: 'message', content: [{ type: 'text', text: 'Inspect src/app.ts' }] } },
+    });
+    const firstTurn = await t1Done;
+    assert.equal(firstTurn.state, 'completed', firstTurn.error?.message);
+    // A cold turn announces itself: route selection at Enter, the spawned harness when ready.
+    const noticeMessages = (prefix) => events
+      .filter((e) => e.type === 'timeline.item' && e.item.type === 'notification' && String(e.item.id).startsWith(prefix))
+      .map((e) => e.item.message);
+    assert.match(noticeMessages('router-start:').at(-1), /selecting route and spawning harness/);
+    assert.match(noticeMessages('router-ready:').at(-1), /Orchestrator session ready on vibe\/zai-glm-5-3/);
+    assert.equal(createdAgents.get('backing-1').provider, 'vibe');
+    assert.equal(createdAgents.get('backing-1').background, true);
+    assert.equal(routedModel(), 'vibe/zai-glm-5-3 (high)');
+    assert.deepEqual(events.findLast((event) => event.type === 'session.usage').usage, contextUsage);
+    assert.equal(usageObservers.size, 0);
+    const persistence = structuredClone(events.findLast((event) => event.type === 'session.persistence').persistence);
+    assert.deepEqual(persistence.data.contextUsage, contextUsage);
+
+    assert.equal(engine.trackChildForBacking('front-agent', 'backing-unregistered', 'front-agent'), false);
+    assert.equal(engine.trackChildForBacking('front-agent', 'backing-1', 'front-agent'), false);
+    const promptCountBeforeBackingFinish = sentPrompts.length;
+    await engine.handleChildTurnFinished({ id: 'backing-1', title: 'orchestrator', provider: 'vibe' }, { kind: 'completed' });
+    assert.equal(sentPrompts.length, promptCountBeforeBackingFinish);
+
+    assert.equal(engine.trackChildForBacking('backing-1', 'child-explorer-1', 'front-agent'), true);
+
+    // 4. Turn 2 fails mid-turn on Vibe -> compacts via Alan -> immediately recovers on OpenCode Mistral!
+    const t2Done = waitTurnDone();
+    await conn.send({
+      type: 'session.prompt',
+      sessionId: 'sess-1',
+      prompt: { clientMessageId: 'msg-2', delivery: 'auto', input: { type: 'message', content: [{ type: 'text', text: 'Finish refactoring src/app.ts' }] } },
+    });
+    assert.equal((await t2Done).state, 'completed');
+
+    assert.equal(compactedCalls.length, 1);
+    assert.equal(compactedCalls[0].interruptedTurn.toolCalls[0].name, 'edit_file');
+    assert.equal(compactedCalls[0].workspaceSummary, '## main\n M src/app.ts');
+    assert.equal(archivedIds.includes('backing-1'), true);
+    assert.equal(createdAgents.get('backing-2').provider, 'opencode');
+    assert.equal(routedModel(), 'opencode/mistral/zai-glm-5-3 (default)');
+    assert.match(sentPrompts[2].text, /Session Handover \(Compacted\)/);
+
+    const vibeBlocked = await healthStore.isCandidateBlocked(routes, { provider: 'vibe', model: 'zai-glm-5-3' });
+    assert.equal(vibeBlocked.blocked, true);
+    assert.equal(vibeBlocked.scopeKey, 'pool:vibe');
+
+    // Child spawned by backing-1 finishes after failover -> re-homed to backing-2!
+    await engine.handleChildTurnFinished({ id: 'child-explorer-1', title: 'explorer', provider: 'opencode' }, { kind: 'completed' });
+    assert.equal(sentPrompts.at(-1).agentId, 'backing-2');
+    assert.match(sentPrompts.at(-1).text, /child-explorer-1/);
+
+    const t3Done = waitTurnDone();
+    await conn.send({
+      type: 'session.prompt',
+      sessionId: 'sess-1',
+      prompt: { clientMessageId: 'msg-3', delivery: 'auto', input: { type: 'message', content: [{ type: 'text', text: 'Trigger router exhaustion' }] } },
+    });
+    assert.equal((await t3Done).state, 'failed');
+    assert.equal(routedModel(), 'standby');
+    // Warm and recovered turns stay quiet: exactly the one cold-start pair.
+    assert.equal(noticeMessages('router-start:').length, 1);
+    assert.equal(noticeMessages('router-ready:').length, 1);
+
+    const poisonedPersistence = structuredClone(persistence);
+    poisonedPersistence.data.childAgentIds = [
+      poisonedPersistence.data.activeBackingAgentId,
+      'child-explorer-1',
+    ];
+    await conn.send({
+      type: 'session.open',
+      requestId: 'restore-1',
+      sessionId: 'restored-session',
+      config: { cwd: '/workspace/paseo-container' },
+      persistence: poisonedPersistence,
+    });
+    assert.deepEqual(events.findLast((event) => event.type === 'session.usage').usage, contextUsage);
+    const restoredOpen = events.findLast((event) => event.type === 'session.opened');
+    assert.deepEqual(restoredOpen.persistence.data.childAgentIds, ['child-explorer-1']);
+    const promptCountBeforeRestoredBackingFinish = sentPrompts.length;
+    await engine.handleChildTurnFinished(
+      { id: poisonedPersistence.data.activeBackingAgentId, title: 'orchestrator', provider: 'vibe' },
+      { kind: 'completed' },
+    );
+    assert.equal(sentPrompts.length, promptCountBeforeRestoredBackingFinish);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('paseo-role loads per-role prompt, skips cooled-down pools, survives catalog timeout, and marks router-backed children visible', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'paseo-role-enh-'));
+  try {
+    const routes = JSON.parse(await readFile(REPO_ROUTES_PATH, 'utf8'));
+    const healthStore = createHealthStore({ filePath: join(dir, 'health.json') });
+
+    // Cool down Vibe pool so fixer-scoped skips Vibe and lands on OpenCode Mistral.
+    await healthStore.recordFailure(
+      routes,
+      { provider: 'vibe', model: 'mistral-large-4-0' },
+      classifyFailure({ message: 'quota exhausted' }),
+    );
+
+    const calls = [];
+    const client = {
+      async fetchAgent() {
+        return {
+          agent: {
+            id: 'backing-orch',
+            provider: 'opencode',
+            currentModeId: 'orchestrator',
+            options: { auto_accept: true },
+            workspaceId: 'ws-1',
+            cwd: '/workspace/paseo-container',
+            background: true,
+            labels: { [ROUTER_FRONT_LABEL]: 'front-router' },
+          },
+        };
+      },
+      async listProviderModels(provider) {
+        calls.push(['catalog', provider]);
+        if (provider === 'opencode') {
+          return { provider, error: null, models: [{ id: 'mistral/zai-glm-5-3-flash' }] };
+        }
+        return { provider, error: null, models: [] };
+      },
+      async createAgent(cfg) {
+        calls.push(['create', cfg.provider, cfg.model, cfg.background]);
+        return {
+          id: 'child-fixer',
+          provider: cfg.provider,
+          model: cfg.model,
+          thinkingOptionId: cfg.thinkingOptionId,
+          currentModeId: cfg.modeId,
+          workspaceId: cfg.workspaceId,
+          cwd: cfg.cwd,
+          status: 'idle',
+          options: cfg.providerOptions,
+          labels: { 'paseo.parent-agent-id': cfg.callerAgentId, ...cfg.labels },
+        };
+      },
+      async sendAgentMessage(id, text) {
+        calls.push(['send', id, text]);
+      },
+    };
+
+    const res = await launchRole({
+      client,
+      routes,
+      selector: 'fixer-scoped',
+      parentId: 'backing-orch',
+      prompt: 'Fix typo in README.md',
+      mode: 'build',
+      routesFilePath: REPO_ROUTES_PATH,
+      healthStore,
+    });
+
+    assert.deepEqual(res, { agentId: 'child-fixer', provider: 'opencode', model: 'mistral/zai-glm-5-3-flash' });
+    assert.equal(calls.some(([op, p]) => op === 'catalog' && p === 'vibe'), false);
+    assert.deepEqual(calls.find(([op]) => op === 'create'), ['create', 'opencode', 'mistral/zai-glm-5-3-flash', false]);
+    const sent = calls.find(([op]) => op === 'send')[2];
+    assert.match(sent, /<role-instructions role="fixer-scoped">/);
+    assert.match(sent, /ponytail skill/);
+    assert.match(sent, /Fix typo in README\.md/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('paseo-router doctor verifies all routes, council seats, and role prompts', async () => {
+  const routes = JSON.parse(await readFile(REPO_ROUTES_PATH, 'utf8'));
+  const fakeClient = {
+    async listProviderModels(provider) {
+      const catalog = {
+        vibe: [
+          { id: 'zai-glm-5-3', thinkingOptions: [{ id: 'low' }, { id: 'high' }, { id: 'max' }] },
+          { id: 'zai-glm-5-3-flash', thinkingOptions: [{ id: 'low' }, { id: 'high' }, { id: 'max' }] },
+          { id: 'zai-glm-5-3-flash-vibe-free', thinkingOptions: [{ id: 'low' }, { id: 'high' }, { id: 'max' }] },
+          { id: 'mistral-large-4-0', thinkingOptions: [{ id: 'low' }, { id: 'high' }, { id: 'max' }] },
+          { id: 'deepseek-v4-1-flash-1017', thinkingOptions: [{ id: 'low' }, { id: 'high' }, { id: 'max' }] },
+        ],
+        opencode: [
+          { id: 'mistral/zai-glm-5-3' },
+          { id: 'mistral/zai-glm-5-3-flash' },
+          { id: 'mistral/mistral-large-4' },
+          { id: 'mistral/mistral-large-latest' },
+          { id: 'mistral/deepseek-v4-1-flash-1017' },
+          { id: 'alan/DeepSeek-V4.1-Flash' },
+          { id: 'alan/mimo-v26-flash-mopd' },
+          { id: 'alan/gpt-oss-120b' },
+          { id: 'alan/mistral-small-4-119b' },
+          { id: 'alan/ILAAS/.mistral-medium-latest' },
+          { id: 'alan/gemma-4-31b' },
+          { id: 'alan/qwen-3.8-27b' },
+          { id: 'alan/mellum2.1-12b-instruct' },
+        ],
+      };
+      return { provider, error: null, models: catalog[provider] ?? [] };
+    },
+  };
+
+  const report = await runDoctor({ client: fakeClient, routes, routesFilePath: REPO_ROUTES_PATH });
+  assert.equal(report.ok, true, JSON.stringify(report.issues, null, 2));
+  assert.equal(report.issues.filter((i) => i.severity === 'error').length, 0);
+});
+
+test('compactAgent compacts router sessions in-place and switches backing provider without creating a new front agent', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'paseo-router-compact-'));
+  try {
+    const healthStore = createHealthStore({ filePath: join(dir, 'health.json') });
+    const createdAgents = new Map();
+    const archivedIds = [];
+    const sentPrompts = [];
+    const subscribers = new Set();
+    let seq = 0;
+
+    const fakeClient = {
+      subscribe(fn) {
+        subscribers.add(fn);
+        return () => subscribers.delete(fn);
+      },
+      async listProviderModels(provider) {
+        if (provider === 'opencode') return { provider, error: null, models: [{ id: 'mistral/mistral-large-latest' }] };
+        if (provider === 'vibe') return { provider, error: null, models: [{ id: 'zai-glm-5-3', thinkingOptions: [{ id: 'high' }] }, { id: 'mistral-large-4-0', thinkingOptions: [{ id: 'high' }] }] };
+        return { provider, error: `Provider ${provider} is disabled`, models: [] };
+      },
+      async listProviderModes(provider) {
+        if (provider === 'vibe') return { provider, error: null, modes: [{ id: 'ask' }, { id: 'accept-edits' }, { id: 'auto-approve', isUnattended: true }] };
+        return { provider, error: null, modes: [{ id: 'plan' }, { id: 'build' }, { id: 'orchestrator', isUnattended: true }] };
+      },
+      async createAgent(cfg) {
+        seq += 1;
+        const id = `backing-${seq}`;
+        const agent = {
+          id,
+          provider: cfg.provider,
+          model: cfg.model,
+          effectiveThinkingOptionId: cfg.provider === 'vibe' ? 'high' : cfg.thinkingOptionId,
+          currentModeId: cfg.modeId,
+          workspaceId: cfg.workspaceId,
+          cwd: cfg.cwd,
+          status: 'idle',
+          options: cfg.providerOptions,
+          labels: cfg.labels ?? {},
+          attachments: cfg.attachments,
+        };
+        createdAgents.set(id, agent);
+        return agent;
+      },
+      async fetchAgent(id) {
+        return { agent: createdAgents.get(id) };
+      },
+      async buildAgentForkContext() {
+        return { attachment: { type: 'text', mimeType: 'text/plain', text: 'User: Hello\nAssistant: World' } };
+      },
+      async archiveAgent(id) {
+        archivedIds.push(id);
+      },
+      async sendAgentMessage(agentId, text) {
+        sentPrompts.push({ agentId, text });
+        const emitStream = (event) => {
+          for (const sub of subscribers) sub({ type: 'agent_stream', agentId, event });
+        };
+        queueMicrotask(() => {
+          emitStream({ type: 'timeline', item: { id: `m-${sentPrompts.length}`, type: 'assistant_message', text: `Reply ${sentPrompts.length}` } });
+          emitStream({ type: 'turn_completed' });
+        });
+      },
+    };
+
+    const engine = createRouterEngine({
+      routesPath: REPO_ROUTES_PATH,
+      healthStore,
+      connectClient: async () => ({ client: fakeClient }),
+      discoverAlanFn: async () => ['gpt-oss-120b'],
+      gitStatusFn: async () => '## main',
+      compactFn: async () => ({
+        text: '## Session Handover (Compacted)\nCompacted context ready.',
+        compactedBy: 'alan/gpt-oss-120b',
+        model: 'gpt-oss-120b',
+      }),
+    });
+
+    const conn = await engine.createRegistration().connect({ versions: [1], capabilities: [] });
+    const events = [];
+    conn.onEvent((ev) => events.push(ev));
+
+    await conn.send({
+      type: 'session.open',
+      requestId: 'open-1',
+      sessionId: 'sess-c',
+      history: 'skip',
+      config: {
+        cwd: '/workspace/paseo-container',
+        env: { PASEO_AGENT_ID: 'front-c', PASEO_WORKSPACE_ID: 'ws-1' },
+        mcpServers: {},
+        settings: {},
+        mode: 'router',
+        persist: true,
+      },
+    });
+
+    const waitTurnDone = () => new Promise((resolve) => {
+      const off = conn.onEvent((ev) => {
+        if (ev.type === 'session.turn' && ['completed', 'failed', 'canceled'].includes(ev.state)) {
+          off();
+          resolve(ev);
+        }
+      });
+    });
+
+    // Run turn 1 on OpenCode Mistral (pin first, then compact onto Vibe).
+    await engine.compactAgent({
+      agentId: 'front-c',
+      targetProvider: 'opencode',
+      targetModel: 'mistral/mistral-large-latest',
+    });
+    const t1 = waitTurnDone();
+    await conn.send({
+      type: 'session.prompt',
+      sessionId: 'sess-c',
+      prompt: { clientMessageId: 'm1', delivery: 'auto', input: { type: 'message', content: [{ type: 'text', text: 'First task' }] } },
+    });
+    assert.equal((await t1).state, 'completed');
+    assert.equal(createdAgents.get('backing-1').provider, 'opencode');
+
+    // Run /compact + switch onto Vibe in-place on the router agent!
+    const compactRes = await engine.compactAgent({
+      agentId: 'front-c',
+      targetProvider: 'vibe',
+      targetModel: 'mistral-large-4-0',
+    });
+    assert.deepEqual(compactRes, {
+      mode: 'in-place',
+      agentId: 'front-c',
+      compactedBy: 'alan/gpt-oss-120b',
+      provider: 'vibe',
+      model: 'mistral-large-4-0',
+    });
+    assert.equal(archivedIds.includes('backing-1'), true);
+    assert.ok(events.some((e) => e.type === 'timeline.item' && e.item.type === 'compaction' && e.item.status === 'completed'));
+    assert.equal(events.findLast((e) => e.type === 'session.metrics').metrics[0].value, 'vibe/mistral-large-4-0 (default)');
+
+    // Next turn runs on Vibe with compacted handover + Vibe inline instructions!
+    const t2 = waitTurnDone();
+    await conn.send({
+      type: 'session.prompt',
+      sessionId: 'sess-c',
+      prompt: { clientMessageId: 'm2', delivery: 'auto', input: { type: 'message', content: [{ type: 'text', text: 'Continue work' }] } },
+    });
+    assert.equal((await t2).state, 'completed');
+    assert.equal(createdAgents.get('backing-2').provider, 'vibe');
+    assert.equal(events.findLast((e) => e.type === 'session.metrics').metrics[0].value, 'vibe/mistral-large-4-0 (high)');
+    assert.match(sentPrompts[1].text, /Session Handover \(Compacted\)/);
+    assert.match(sentPrompts[1].text, /<session-instructions>/);
+
+    // Concrete direct agent compaction creates replacement with compacted attachment and archives old agent.
+    createdAgents.set('direct-opencode', {
+      id: 'direct-opencode',
+      provider: 'opencode',
+      model: 'mistral/mistral-large-latest',
+      currentModeId: 'orchestrator',
+      workspaceId: 'ws-1',
+      cwd: '/workspace/paseo-container',
+      title: 'Direct OpenCode',
+      status: 'idle',
+      labels: {},
+    });
+    const directRes = await engine.compactAgent({
+      agentId: 'direct-opencode',
+      targetProvider: 'vibe',
+      targetModel: 'mistral-large-4-0',
+    });
+    assert.equal(directRes.mode, 'replaced');
+    assert.equal(directRes.previousAgentId, 'direct-opencode');
+    assert.equal(directRes.compactedBy, 'alan/gpt-oss-120b');
+    assert.equal(directRes.provider, 'vibe');
+    assert.equal(archivedIds.includes('direct-opencode'), true);
+    const replacement = createdAgents.get(directRes.agentId);
+    assert.equal(replacement.attachments[0].contextKind, 'chat_history');
+    assert.match(replacement.attachments[0].text, /Session Handover \(Compacted\)/);
+
+    // Switching permissions on router ('full-access' -> 'ask') keeps Orchestrator agent and rotates backing to attended mode.
+    const cfgRes = await engine.configureAgent({ agentId: 'front-c', permissions: 'ask' });
+    assert.deepEqual(cfgRes, { agentId: 'front-c', permissions: 'ask', thinkingOptionId: null });
+    assert.equal(archivedIds.includes('backing-2'), true);
+    const permMetric = events.findLast((e) => e.type === 'session.metrics').metrics.find((m) => m.label === 'Permissions');
+    assert.equal(permMetric.value, 'ask');
+
+    const t3 = waitTurnDone();
+    await conn.send({
+      type: 'session.prompt',
+      sessionId: 'sess-c',
+      prompt: { clientMessageId: 'm3', delivery: 'auto', input: { type: 'message', content: [{ type: 'text', text: 'Run attended' }] } },
+    });
+    assert.equal((await t3).state, 'completed');
+    const attendedBacking = [...createdAgents.values()].at(-1);
+    assert.equal(attendedBacking.provider, 'vibe');
+    assert.equal(attendedBacking.currentModeId, 'accept-edits');
+    assert.deepEqual(attendedBacking.options, { auto_accept: false });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

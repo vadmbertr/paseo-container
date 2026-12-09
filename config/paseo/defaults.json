@@ -1,0 +1,112 @@
+{
+  "pluginsEnabled": true,
+  "plugins": {
+    "paseo-ecologits": {
+      "source": "directory",
+      "path": "/opt/paseo-ecologits",
+      "enabled": true
+    },
+    "paseo-box-router": {
+      "source": "directory",
+      "path": "/opt/paseo-box-router",
+      "enabled": true
+    }
+  },
+  "daemon": {
+    "appendSystemPrompt": "Delegate only through Paseo, even when the child uses the same harness. For specialist delegation choose a role from /opt/paseo-box-config/paseo/routes.json and run paseo-role ROLE --mode plan|build with the task on stdin (choose one mode). It selects the model from the ordered chain and returns the child agent ID. Supervise the child through Paseo. If launch status is uncertain, inspect Paseo and do not submit the task again. If the route cannot launch, report why or work directly; do not use a harness-native subagent.\n\nThe lead judges complexity by uncertainty, blast radius, and how hard the result is to verify, not file count. If unclear, do a short read-only explorer or librarian pass and reassess. Scoped: the change is understood, bounded, and has a focused check; do it directly if simpler or use fixer-scoped. Substantial: the goal is clear but there is investigation, cross-component coordination, or broader verification; plan first and delegate implementation to fixer or designer. Hard or high-risk: the cause or design is uncertain, a shared contract is at stake, rollback is hard, or evidence invalidates the plan; stop, consult oracle or council, and re-plan. Give each child scope, constraints, expected output, and verification. Do not escalate just because a routine check failed. Parallelize only non-overlapping edits.\n\nFor independent review use oracle or council seats across council/balanced/glm, council/balanced/mistral, and council/balanced/alan; seek independent opinions and do not count the chair twice. Confirm a started child has stopped and inspect its changes before handing off.",
+    "mcp": {
+      "enabled": true,
+      "injectIntoAgents": true
+    },
+    "agentProfiles": [
+      {
+        "id": "pc-orchestrator",
+        "name": "Orchestrator",
+        "provider": "router",
+        "model": "orchestrator",
+        "modeId": "router",
+        "notes": "Single resilient orchestrator entry point. Dispatches across the orchestrator fallback chain with immediate failover and free Alan session compaction."
+      },
+      {
+        "id": "pc-explorer",
+        "name": "Explorer",
+        "provider": "opencode",
+        "model": "alan/DeepSeek-V4.1-Flash",
+        "notes": "Read-only code discovery. The explorer route tries Alan first, then Mistral."
+      },
+      {
+        "id": "pc-librarian",
+        "name": "Librarian",
+        "provider": "opencode",
+        "model": "alan/DeepSeek-V4.1-Flash",
+        "notes": "Research docs and precedents. The librarian route tries Alan first, then Mistral."
+      },
+      {
+        "id": "pc-designer",
+        "name": "Designer",
+        "provider": "vibe",
+        "model": "zai-glm-5-3",
+        "thinkingOptionId": "high",
+        "notes": "Design interfaces and workflows. Uses GLM 5.3 on Vibe first, then OpenCode Mistral."
+      },
+      {
+        "id": "pc-fixer-scoped",
+        "name": "Scoped Fixer",
+        "provider": "vibe",
+        "model": "zai-glm-5-3-flash",
+        "thinkingOptionId": "high",
+        "notes": "Implement a bounded change with a focused check. Uses GLM 5.3 Flash on Vibe first, then OpenCode Mistral."
+      },
+      {
+        "id": "pc-fixer",
+        "name": "Fixer",
+        "provider": "vibe",
+        "model": "zai-glm-5-3",
+        "thinkingOptionId": "high",
+        "notes": "Implement substantial changes and verify them. Uses GLM 5.3 on Vibe first, then OpenCode Mistral."
+      },
+      {
+        "id": "pc-vibe",
+        "name": "Vibe",
+        "provider": "vibe",
+        "model": "zai-glm-5-3",
+        "thinkingOptionId": "high",
+        "notes": "Implementation and review through Mistral Vibe (Vibe plan quota)."
+      },
+      {
+        "id": "pc-mistral",
+        "name": "Mistral",
+        "provider": "opencode",
+        "model": "mistral/mistral-large-4",
+        "notes": "Implementation, synthesis, and second opinions through Mistral Studio on OpenCode."
+      },
+      {
+        "id": "pc-reviewer",
+        "name": "Reviewer",
+        "provider": "vibe",
+        "model": "zai-glm-5-3",
+        "thinkingOptionId": "max",
+        "notes": "Independent architecture and review using GLM 5.3 at max reasoning."
+      },
+      {
+        "id": "pc-council",
+        "name": "Council",
+        "provider": "vibe",
+        "model": "zai-glm-5-3",
+        "thinkingOptionId": "high",
+        "notes": "Chair the council, seek independent opinions from council/balanced/glm, council/balanced/mistral, and council/balanced/alan, and synthesize. Do not count the chair twice."
+      }
+    ]
+  },
+  "agents": {
+    "resumeOnStartup": false,
+    "providers": {
+      "vibe": {
+        "extends": "acp",
+        "label": "Mistral Vibe",
+        "description": "Mistral Vibe over ACP (vibe-acp); MCP servers are declared in ~/.vibe/config.toml because vibe-acp only accepts HTTP MCP",
+        "command": ["vibe-acp"]
+      }
+    }
+  }
+}

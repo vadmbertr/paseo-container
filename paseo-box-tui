@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# paseo-tui's config dir is seeded in container tmpfs so the password is not
+# in argv or the persistent home.
+umask 077
+if [[ -d /dev/shm && -w /dev/shm ]]; then
+    PASEO_TUI_CONFIG_DIR="$(mktemp -d /dev/shm/pc-tui.XXXXXX)"
+else
+    PASEO_TUI_CONFIG_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pc-tui.XXXXXX")"
+fi
+export PASEO_TUI_CONFIG_DIR
+trap 'rm -rf -- "$PASEO_TUI_CONFIG_DIR"' EXIT
+trap 'exit 129' HUP
+trap 'exit 143' TERM
+
+listen="${PASEO_LISTEN:-}"
+if [[ -z "$listen" || "$listen" == *:auto ]]; then
+    pid_file="${PASEO_HOME:-${HOME}/.paseo}/paseo.pid"
+    if [[ -r "$pid_file" ]]; then
+        listen="$(jq -r '.listen // empty' "$pid_file" 2>/dev/null || true)"
+    fi
+fi
+listen="${listen:-127.0.0.1:6767}"
+case "$listen" in
+    0.0.0.0:*) listen="127.0.0.1:${listen#0.0.0.0:}" ;;
+    "[::]:"*)  listen="127.0.0.1:${listen#\[::\]:}" ;;
+    :*)        listen="127.0.0.1${listen}" ;;
+esac
+
+jq -n --arg url "ws://${listen}/ws" '{
+    defaultHostId: "local",
+    hosts: [{
+        id: "local",
+        label: "local",
+        url: $url,
+        password: env.PASEO_PASSWORD
+    }]
+}' >"$PASEO_TUI_CONFIG_DIR/hosts.json"
+
+# Orchestrator defaults: full-access permissions per provider and the
+# orchestrator model/thinking from routes.json.
+config_dir="${PASEO_BOX_CONFIG_DIR:-/opt/paseo-box-config}"
+jq -n --rawfile orchestrator "$config_dir/paseo/orchestrator.md" \
+      --slurpfile routes "$config_dir/paseo/routes.json" '
+    ($routes[0].roles.orchestrator.candidates // []) as $candidates |
+    def route_for($p):
+        ($candidates | map(select(.provider == $p)) | .[0]) // {};
+    def orch($p; $mode):
+        (route_for($p)) as $r |
+        $mode
+        + (if $r.model then { model: $r.model } else {} end)
+        + (if $r.thinking then { thinkingOptionId: $r.thinking } else {} end);
+    ($routes[0].router // {}) as $router |
+    {
+        terminalShell: env.PASEO_TUI_TERMINAL_SHELL,
+        agentDefaults: {
+            provider: "router",
+            model: ($router.defaultRole // "orchestrator"),
+            modeId: ($router.defaultMode // "orchestrator"),
+            orchestratorPrompt: $orchestrator,
+            orchestratorModes: {
+                opencode: orch("opencode"; { modeId: "orchestrator", options: { auto_accept: true } }),
+                vibe: orch("vibe"; { modeId: "auto-approve", options: { auto_accept: true } })
+            }
+        }
+    }
+' >"$PASEO_TUI_CONFIG_DIR/config.json"
+
+paseo-tui "$@"

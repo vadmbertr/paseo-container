@@ -1,0 +1,177 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if (($#)); then
+    exec paseo-docker-entrypoint "$@"
+fi
+
+as_paseo=()
+if ((EUID == 0)); then as_paseo=(gosu paseo); fi
+
+# Fix legacy root-owned skill directories before config/sync runs as paseo.
+if ((EUID == 0)); then
+    for skill_dir in \
+        "${XDG_CONFIG_HOME:-${HOME}/.config}/opencode/skills" \
+        "${HOME}/.agents/skills"; do
+        if [[ -d "$skill_dir" && ! -L "$skill_dir" && "$(stat -c %u "$skill_dir")" == 0 ]]; then
+            find "$skill_dir" -xdev -mindepth 1 \
+                \( -type d -exec mountpoint -q -- {} \; -prune \) -o \
+                \( -user root -execdir chown -h paseo:paseo -- {} + \)
+            chown -h paseo:paseo -- "$skill_dir"
+        fi
+    done
+fi
+
+paseo-docker-entrypoint bash /opt/paseo-box-config/sync
+
+XERJ_DATA="${XDG_DATA_HOME:-${HOME}/.local/share}/xerj"
+[[ ! -L "$XERJ_DATA" ]] || { echo "XERJ data directory is a symlink" >&2; exit 1; }
+mkdir -p "$XERJ_DATA"
+# Migrate a volume from the old root-run XERJ, without touching other mounts.
+if ((EUID == 0)) && [[ "$(stat -c %u "$XERJ_DATA")" == 0 ]]; then
+    find "$XERJ_DATA" -xdev -mindepth 1 \
+        \( -type d -exec mountpoint -q -- {} \; -prune \) -o \
+        \( -user root -execdir chown -h paseo:paseo -- {} + \)
+    chown -h paseo:paseo -- "$XERJ_DATA"
+fi
+
+cleanup() {
+    local pid
+    if [[ -n "${XERJ_URL_FILE:-}" ]]; then
+        rm -f "$XERJ_URL_FILE" 2>/dev/null || true
+    fi
+    for pid in "${PASEO_PID:-}" "${INDEX_PID:-}" "${XERJ_PID:-}"; do
+        [[ -z "$pid" ]] || kill "$pid" 2>/dev/null || true
+    done
+    wait
+}
+trap cleanup EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+
+pick_free_ports() {
+    local count="$1" ex_start="${2:-0}" ex_end="${3:-0}"
+    node -e '
+        const net = require("node:net");
+        const count = Number(process.argv[1]);
+        const exStart = Number(process.argv[2]);
+        const exEnd = Number(process.argv[3]);
+        const tryListen = (port) => new Promise((resolve, reject) => {
+            const s = net.createServer();
+            s.unref();
+            s.once("error", reject);
+            s.listen(port, "127.0.0.1", () => resolve(s));
+        });
+        const closeAll = (list) => Promise.all(list.map((s) => new Promise((r) => s.close(r))));
+        (async () => {
+            if (count === 1) {
+                for (let i = 0; i < 64; i++) {
+                    const s = await tryListen(0);
+                    const p = s.address().port;
+                    await closeAll([s]);
+                    if (!(exStart && p >= exStart && p <= exEnd)) {
+                        process.stdout.write(String(p));
+                        return;
+                    }
+                }
+            } else {
+                for (let i = 0; i < 128; i++) {
+                    const base = 20000 + Math.floor(Math.random() * 40000);
+                    const held = [];
+                    try {
+                        for (let offset = 0; offset < count; offset++) {
+                            held.push(await tryListen(base + offset));
+                        }
+                        await closeAll(held);
+                        process.stdout.write(String(base));
+                        return;
+                    } catch {
+                        await closeAll(held);
+                    }
+                }
+            }
+            process.stderr.write("Could not find free loopback port(s)\n");
+            process.exit(1);
+        })();
+    ' "$count" "$ex_start" "$ex_end"
+}
+
+xerj_args=(--data-dir "$XERJ_DATA")
+xerj_port_start=9200
+xerj_port_end=9200
+if [[ -n "${PC_XERJ_PORT:-}" ]]; then
+    if [[ "$PC_XERJ_PORT" == auto ]]; then
+        xerj_port_start="$(pick_free_ports 3)"
+    elif [[ "$PC_XERJ_PORT" =~ ^[0-9]+$ ]] && ((PC_XERJ_PORT >= 1024 && PC_XERJ_PORT <= 65533)); then
+        xerj_port_start="$PC_XERJ_PORT"
+    else
+        echo "Invalid PC_XERJ_PORT: $PC_XERJ_PORT (expected 'auto' or 1024..65533)" >&2
+        exit 1
+    fi
+    xerj_port_end=$((xerj_port_start + 2))
+    xerj_args+=(--port "$xerj_port_start")
+fi
+
+"${as_paseo[@]}" bash -c 'umask 077; dir="$1"; shift; exec xerj "$@" >"$dir/xerj.log" 2>&1' _ "$XERJ_DATA" "${xerj_args[@]}" &
+XERJ_PID=$!
+
+export XERJ_URL="http://127.0.0.1:${xerj_port_start}"
+unset XERJ_API_KEY XERJ_AUTH
+ready=false
+for _ in {1..60}; do
+    if ! kill -0 "$XERJ_PID" 2>/dev/null; then
+        echo "XERJ exited unexpectedly; see $XERJ_DATA/xerj.log" >&2
+        exit 1
+    fi
+    if [[ -s "$XERJ_DATA/admin.key" ]] &&
+        XERJ_API_KEY="$("${as_paseo[@]}" cat -- "$XERJ_DATA/admin.key")" &&
+        [[ -n "$XERJ_API_KEY" ]]; then
+        XERJ_AUTH="ApiKey $XERJ_API_KEY"
+        if status="$(curl -s --noproxy '*' --max-time 2 -o /dev/null -w '%{http_code}' \
+            -H "Authorization: $XERJ_AUTH" "$XERJ_URL/_cat/indices")" && [[ "$status" == 2[0-9][0-9] ]]; then
+            ready=true
+            break
+        fi
+    fi
+    sleep 1
+done
+if [[ "$ready" != true ]]; then
+    echo "XERJ did not become ready; see $XERJ_DATA/xerj.log" >&2
+    exit 1
+fi
+export XERJ_API_KEY XERJ_AUTH
+XERJ_URL_FILE="$XERJ_DATA/xerj.url"
+"${as_paseo[@]}" bash -c 'umask 077; tmp="$1.tmp.$$"; printf "%s\n" "$2" >"$tmp" && mv -f "$tmp" "$1"' _ "$XERJ_URL_FILE" "$XERJ_URL"
+
+if [[ "${PC_XERJ_INDEX:-0}" == 1 ]]; then
+    "${as_paseo[@]}" xerj autoindex /workspace --prefix "${PC_XERJ_PREFIX:-ax}" &
+    INDEX_PID=$!
+    if wait "$INDEX_PID"; then status=0; else status=$?; fi
+    unset INDEX_PID
+    # XERJ returns 3 for successful indexing with skipped/junk files.
+    if [[ "$status" != 0 && "$status" != 3 ]]; then
+        echo "XERJ autoindex failed with status $status; continuing to the daemon" >&2
+    fi
+fi
+
+if [[ -n "${GH_TOKEN:-}" ]]; then
+    "${as_paseo[@]}" gh auth setup-git --hostname github.com || true
+    "${as_paseo[@]}" git config --global url."https://github.com/".insteadOf "git@github.com:" || true
+fi
+
+if [[ "${PASEO_LISTEN:-}" == *:auto ]]; then
+    paseo_host="${PASEO_LISTEN%:auto}"
+    paseo_port="$(pick_free_ports 1 "$xerj_port_start" "$xerj_port_end")"
+    export PASEO_LISTEN="${paseo_host}:${paseo_port}"
+fi
+
+paseo-docker-entrypoint &
+PASEO_PID=$!
+if wait -n -p exited "$PASEO_PID" "$XERJ_PID"; then status=0; else status=$?; fi
+if [[ "${exited:-}" == "$XERJ_PID" ]]; then
+    unset XERJ_PID
+    echo "XERJ stopped while Paseo was running; see $XERJ_DATA/xerj.log" >&2
+    exit 1
+fi
+unset PASEO_PID
+exit "$status"
