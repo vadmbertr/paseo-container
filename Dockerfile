@@ -55,7 +55,7 @@ RUN opencode --version \
 RUN curl -fsSL https://xerj.org/get \
     | XERJ_INSTALL_DIR=/usr/local/bin sh
 
-ARG PASEO_ECOLOGITS_VERSION=v0.1.0
+ARG PASEO_ECOLOGITS_VERSION=v0.1.1
 ARG PASEO_ECOLOGITS_REPO=vadmbertr/paseo-ecologits
 RUN git clone --depth 1 --branch "${PASEO_ECOLOGITS_VERSION}" \
         "https://github.com/${PASEO_ECOLOGITS_REPO}.git" /opt/paseo-ecologits \
@@ -79,7 +79,7 @@ COPY config/opencode-xerj.json /etc/opencode/opencode.json
 # public download endpoint is used. The token is passed as a build secret so it
 # never lands in image layers or build args.
 ARG TARGETARCH
-ARG PASEO_TUI_VERSION=v0.1.0
+ARG PASEO_TUI_VERSION=v0.1.1
 ARG PASEO_TUI_REPO=vadmbertr/paseo-tui
 RUN --mount=type=secret,id=gh_token \
     set -eu; \
