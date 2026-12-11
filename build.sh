@@ -3,8 +3,15 @@ set -euo pipefail
 
 BOX="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 
-OCI_IMAGE="${PASEO_BOX_IMAGE:-ghcr.io/vadmbertr/paseo-container:latest}"
-LOCAL_IMAGE="paseo-box:local"
+DEFAULT_OCI_IMAGE="ghcr.io/vadmbertr/paseo-container:latest"
+DEFAULT_LOCAL_IMAGE="paseo-box:local"
+if [[ -f "$BOX/box.env" ]]; then
+    # shellcheck source=/dev/null
+    source "$BOX/box.env"
+fi
+
+OCI_IMAGE="${PASEO_BOX_IMAGE:-$DEFAULT_OCI_IMAGE}"
+LOCAL_IMAGE="$DEFAULT_LOCAL_IMAGE"
 SIF="${PC_SIF:-$BOX/paseo-box.sif}"
 
 resolve_gh_token() {

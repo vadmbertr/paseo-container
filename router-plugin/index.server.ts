@@ -5,7 +5,12 @@ import {
   discoverAlanModelIds,
   rankAlanCompactorModels,
 } from "./server/alan-compactor.mjs";
-import { DEFAULT_ROUTES_PATH, ROUTER_FRONT_LABEL, ROUTER_ROLE_LABEL } from "./server/core.mjs";
+import {
+  applyAntigravityXerjHint,
+  DEFAULT_ROUTES_PATH,
+  ROUTER_FRONT_LABEL,
+  ROUTER_ROLE_LABEL,
+} from "./server/core.mjs";
 import { classifyFailure } from "./server/errors.mjs";
 import { createHealthStore } from "./server/health.mjs";
 import { createRouterEngine, ROUTER_PROVIDER_ID } from "./server/provider.mjs";
@@ -108,6 +113,9 @@ export default function contribute(server: PluginServerContext) {
       engine.trackChildForBacking(agent.parentAgentId, agent.id, undefined);
     }
   });
+
+  // Ensure Antigravity sessions receive XERJ guidance (Flaw #4 belt-and-suspenders).
+  server.addHook("agent.open.before", async ({ request }) => applyAntigravityXerjHint(request));
 
   // The router records backing turn outcomes after any same-model retries.
   server.addHook("agent.turn.after", async ({ agent, outcome }, { paseo }) => {

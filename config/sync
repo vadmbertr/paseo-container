@@ -5,7 +5,7 @@ umask 077
 src="$(cd "$(dirname "$0")" && pwd)"
 oc="$XDG_CONFIG_HOME/opencode"
 vibe="${VIBE_HOME:-$HOME/.vibe}"
-mkdir -p "$oc/agents" "$oc/skills" "$vibe" "$HOME/.agents/skills"
+mkdir -p "$oc/agents" "$oc/skills" "$vibe" "$HOME/.agents/skills" "$PASEO_HOME"
 
 # Seed harness defaults without replacing existing user files.
 if [[ ! -e "$oc/opencode.json" && ! -e "$oc/opencode.jsonc" ]]; then
@@ -113,6 +113,12 @@ for oc_cfg in "$oc/opencode.jsonc" "$oc/opencode.json"; do
         merge "$oc_cfg" 'del(.providers.alan.models)'
     fi
 done
+
+# Run optional overlay seeding and pre-merge migrations (inherits src, merge, etc.).
+if [[ -f "$src/sync.local" ]]; then
+    # shellcheck source=/dev/null
+    source "$src/sync.local"
+fi
 
 merge "$PASEO_HOME/config.json" '
     (.daemon.agentProfiles // [] | map(.id)) as $ids |

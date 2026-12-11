@@ -10,11 +10,25 @@ export const ROLE_FINISH_KEY = 'paseo.router-initial-finish';
 export const DEFAULT_TIMEOUT_MS = 120_000;
 export const DEFAULT_CATALOG_TIMEOUT_MS = 15_000;
 
-export const CONCRETE_PROVIDERS = ['opencode', 'vibe'];
+export const CONCRETE_PROVIDERS = ['opencode', 'codex', 'antigravity', 'vibe'];
 export const PROVIDERS_WITHOUT_SYSTEM_PROMPT = new Set(['vibe']);
+export const XERJ_GUIDANCE =
+  'Use XERJ for indexed code discovery; call `xerj_map` before searching an unfamiliar index and verify results against the working tree.';
+
+export function applyAntigravityXerjHint(request) {
+  if (request?.provider !== 'antigravity') return;
+  const existing = request.appendSystemPrompt ?? [];
+  if (existing.some((text) => text.includes('xerj_map'))) return;
+  return {
+    ...request,
+    appendSystemPrompt: [...existing, XERJ_GUIDANCE],
+  };
+}
 
 export const FULL_ACCESS_MODES = {
+  codex: 'full-access',
   opencode: 'orchestrator',
+  antigravity: 'full-access',
   vibe: 'auto-approve',
 };
 
@@ -154,6 +168,10 @@ export function resolveQuotaPool(routes, provider, model) {
         }
       }
     }
+  }
+  if (provider === 'antigravity') {
+    if (typeof model === 'string' && model.startsWith('claude-')) return 'google-anthropic';
+    if (typeof model === 'string' && model.startsWith('gemini-')) return 'google-gemini';
   }
   if (provider === 'opencode' && typeof model === 'string') {
     if (model.startsWith('alan/')) return 'opencode-alan';

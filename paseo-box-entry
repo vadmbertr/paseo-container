@@ -12,7 +12,8 @@ if ((EUID == 0)); then as_paseo=(gosu paseo); fi
 if ((EUID == 0)); then
     for skill_dir in \
         "${XDG_CONFIG_HOME:-${HOME}/.config}/opencode/skills" \
-        "${HOME}/.agents/skills"; do
+        "${HOME}/.agents/skills" \
+        "${HOME}/.gemini/config/skills"; do
         if [[ -d "$skill_dir" && ! -L "$skill_dir" && "$(stat -c %u "$skill_dir")" == 0 ]]; then
             find "$skill_dir" -xdev -mindepth 1 \
                 \( -type d -exec mountpoint -q -- {} \; -prune \) -o \

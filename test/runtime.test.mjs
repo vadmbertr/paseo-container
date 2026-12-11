@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
-import { chmod, copyFile, mkdtemp, mkdir, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { chmod, copyFile, cp, mkdtemp, mkdir, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
@@ -9,6 +9,41 @@ import { fileURLToPath } from 'node:url';
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const BASE_PATH = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
+
+function findPython3() {
+  for (const candidate of ['/usr/bin/python3', '/usr/local/bin/python3']) {
+    if (existsSync(candidate)) return candidate;
+  }
+  const uvBase = '/usr/local/share/uv/python';
+  if (existsSync(uvBase)) {
+    for (const entry of readdirSync(uvBase)) {
+      const bin = join(uvBase, entry, 'bin', 'python3');
+      if (existsSync(bin)) return bin;
+    }
+  }
+  return 'python3';
+}
+
+const PYTHON3 = findPython3();
+
+function loadRepoBoxDefaults() {
+  const defaults = {
+    DEFAULT_OCI_IMAGE: 'ghcr.io/vadmbertr/paseo-container:latest',
+    DEFAULT_LOCAL_IMAGE: 'paseo-box:local',
+    DEFAULT_NAME: 'paseo',
+    DEFAULT_XERJ_VOLUME: 'paseo-box-xerj',
+    DEFAULT_LOGIN_HARNESSES: 'opencode vibe',
+  };
+  const boxEnvPath = join(REPO, 'box.env');
+  if (!existsSync(boxEnvPath)) return defaults;
+  for (const line of readFileSync(boxEnvPath, 'utf8').split('\n')) {
+    const match = /^([A-Z0-9_]+)="([^"]*)"$/.exec(line.trim());
+    if (match) defaults[match[1]] = match[2];
+  }
+  return defaults;
+}
+
+const REPO_BOX = loadRepoBoxDefaults();
 
 async function makeCleanBin(dir) {
   const binDir = join(dir, 'clean-bin');
@@ -32,8 +67,12 @@ async function writeExec(filePath, content) {
   await chmod(filePath, 0o755);
 }
 
-async function setupBoxCopy(dir, files) {
-  for (const rel of files) {
+async function setupBoxCopy(dir, files, { includeBoxEnv = true } = {}) {
+  const list = [...files];
+  if (includeBoxEnv && (list.includes('build.sh') || list.includes('pc')) && existsSync(join(REPO, 'box.env'))) {
+    list.push('box.env');
+  }
+  for (const rel of list) {
     const dest = join(dir, rel);
     await mkdir(dirname(dest), { recursive: true });
     await copyFile(join(REPO, rel), dest);
@@ -107,14 +146,14 @@ printf 'DOC|%s\n' "$*" >> ${JSON.stringify(logFile)}
     const lines = (await readFile(logFile, 'utf8')).trim().split('\n');
     assert.equal(
       lines[0],
-      `APP|${box}/home/.apptainer|${box}/home/.apptainer/cache|pull --force ${box}/paseo-box.sif docker://ghcr.io/vadmbertr/paseo-container:latest`,
+      `APP|${box}/home/.apptainer|${box}/home/.apptainer/cache|pull --force ${box}/paseo-box.sif docker://${REPO_BOX.DEFAULT_OCI_IMAGE}`,
     );
     assert.equal(
       lines[1],
       `APP|${box}/home/.apptainer|${box}/home/.apptainer/cache|pull --force ${customSif} docker://ghcr.io/example/paseo:v1`,
     );
-    assert.equal(lines[2], 'DOC|pull ghcr.io/vadmbertr/paseo-container:latest');
-    assert.equal(lines[3], 'DOC|tag ghcr.io/vadmbertr/paseo-container:latest paseo-box:local');
+    assert.equal(lines[2], `DOC|pull ${REPO_BOX.DEFAULT_OCI_IMAGE}`);
+    assert.equal(lines[3], `DOC|tag ${REPO_BOX.DEFAULT_OCI_IMAGE} ${REPO_BOX.DEFAULT_LOCAL_IMAGE}`);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -301,11 +340,60 @@ printf '%s\\n' "$@" > ${JSON.stringify(argvFile)}
     assert.equal(config.agentDefaults.model, 'orchestrator');
     assert.equal(config.agentDefaults.modeId, 'orchestrator');
     assert.ok(config.agentDefaults.orchestratorPrompt.length > 0);
-    for (const p of ['opencode', 'vibe']) {
+    const routes = JSON.parse(await readFile(join(REPO, 'config', 'paseo', 'routes.json'), 'utf8'));
+    const routeProviders = new Set((routes.roles?.orchestrator?.candidates ?? []).map((c) => c.provider));
+    const expectedModes = ['opencode', 'vibe', ...['codex', 'antigravity'].filter((p) => routeProviders.has(p))].sort();
+    for (const p of expectedModes) {
       assert.ok(config.agentDefaults.orchestratorModes[p], `missing orchestratorModes.${p}`);
     }
-    assert.deepEqual(Object.keys(config.agentDefaults.orchestratorModes).sort(), ['opencode', 'vibe']);
+    assert.deepEqual(Object.keys(config.agentDefaults.orchestratorModes).sort(), expectedModes);
     assert.deepEqual((await readFile(argvFile, 'utf8')).trim().split('\n'), ['--theme', 'opencode2']);
+
+    // 1b. Routes with Codex and Antigravity add their full-access orchestratorModes automatically.
+    const personalCfgDir = join(dir, 'personal-cfg');
+    await mkdir(join(personalCfgDir, 'paseo'), { recursive: true });
+    await copyFile(join(REPO, 'config', 'paseo', 'orchestrator.md'), join(personalCfgDir, 'paseo', 'orchestrator.md'));
+    await writeFile(
+      join(personalCfgDir, 'paseo', 'routes.json'),
+      JSON.stringify({
+        router: { defaultRole: 'orchestrator', defaultMode: 'orchestrator' },
+        roles: {
+          orchestrator: {
+            promptFile: 'orchestrator.md',
+            candidates: [
+              { provider: 'codex', model: 'gpt-6.2-sol', thinking: 'high' },
+              { provider: 'antigravity', model: 'gemini-4-neon', thinking: 'high' },
+              { provider: 'vibe', model: 'zai-glm-5-3', thinking: 'high' },
+              { provider: 'opencode', model: 'mistral/zai-glm-5-3' },
+            ],
+          },
+        },
+      }),
+    );
+    execFileSync('bash', [join(REPO, 'paseo-box-tui')], {
+      env: {
+        PATH: `${fakeBin}:${BASE_PATH}`,
+        HOME: fakeHome,
+        PASEO_HOME: join(fakeHome, '.paseo'),
+        PASEO_BOX_CONFIG_DIR: personalCfgDir,
+        PASEO_PASSWORD: 'pw-personal',
+      },
+    });
+    config = JSON.parse(await readFile(`${outFile}.config`, 'utf8'));
+    assert.deepEqual(
+      Object.keys(config.agentDefaults.orchestratorModes).sort(),
+      ['antigravity', 'codex', 'opencode', 'vibe'],
+    );
+    assert.deepEqual(config.agentDefaults.orchestratorModes.codex, {
+      modeId: 'full-access',
+      model: 'gpt-6.2-sol',
+      thinkingOptionId: 'high',
+    });
+    assert.deepEqual(config.agentDefaults.orchestratorModes.antigravity, {
+      modeId: 'full-access',
+      model: 'gemini-4-neon',
+      thinkingOptionId: 'high',
+    });
 
     // 2. Rewrites 0.0.0.0:6767 and leaves terminalShell null when unset.
     execFileSync('bash', [join(REPO, 'paseo-box-tui')], {
@@ -352,7 +440,7 @@ esac
 
     const runInPty = (args) =>
       spawnSync(
-        'python3',
+        PYTHON3,
         [
           '-c',
           'import os, pty, subprocess, sys; m, s = pty.openpty(); rc = subprocess.run(sys.argv[1:], stdin=s, stdout=s, stderr=s).returncode; os.close(s); os.close(m); raise SystemExit(rc)',
@@ -432,7 +520,7 @@ fi
 
     const lines = (await readFile(logFile, 'utf8')).trim().split('\n');
     assert.match(lines[0], /^tok-from-env\|build --secret id=gh_token,env=GH_TOKEN /);
-    assert.match(lines[1], /^\|build -t paseo-box:local /);
+    assert.equal(lines[1], `|build -t ${REPO_BOX.DEFAULT_LOCAL_IMAGE} ${box}`);
     assert.doesNotMatch(lines[1], /gh_token/);
     assert.match(lines[2], /^tok-from-gh\|build --secret id=gh_token,env=GH_TOKEN /);
     assert.match(lines[3], /^tok-from-secrets\|build --secret id=gh_token,env=GH_TOKEN /);
@@ -557,7 +645,7 @@ esac
 
     const runPcInPty = () =>
       spawnSync(
-        'python3',
+        PYTHON3,
         [
           '-c',
           'import os, pty, subprocess, sys; m, s = pty.openpty(); rc = subprocess.run(sys.argv[1:], stdin=s, stdout=s, stderr=s).returncode; os.close(s); os.close(m); raise SystemExit(rc)',
@@ -617,6 +705,266 @@ done
     } finally {
       spawnSync(join(box, 'pc'), ['stop'], { env: appEnv, encoding: 'utf8' });
     }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('shared launchers isolate base and personal Docker tags, mounts, login harnesses, and overrides', async () => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'pc-variants-test-')));
+  try {
+    const baseBox = join(dir, 'base-box');
+    const personalBox = join(dir, 'personal-box');
+    const docBin = join(dir, 'doc-bin');
+    const appBin = join(dir, 'app-bin');
+    const cleanBin = await makeCleanBin(dir);
+    const docLog = join(dir, 'docker.log');
+    const appLog = join(dir, 'apptainer.log');
+    const stateFile = join(dir, 'state');
+
+    await mkdir(baseBox, { recursive: true });
+    await mkdir(personalBox, { recursive: true });
+    await mkdir(docBin, { recursive: true });
+    await mkdir(appBin, { recursive: true });
+    await setupBoxCopy(baseBox, ['build.sh', 'pc'], { includeBoxEnv: false });
+    await setupBoxCopy(personalBox, ['build.sh', 'pc'], { includeBoxEnv: false });
+    await writeFile(
+      join(personalBox, 'box.env'),
+      [
+        'DEFAULT_OCI_IMAGE="ghcr.io/vadmbertr/my-paseo-container:latest"',
+        'DEFAULT_LOCAL_IMAGE="my-paseo-box:local"',
+        'DEFAULT_NAME="my-paseo"',
+        'DEFAULT_XERJ_VOLUME="my-paseo-box-xerj"',
+        'DEFAULT_LOGIN_HARNESSES="codex agy vibe opencode"',
+        '',
+      ].join('\n'),
+    );
+
+    await writeExec(join(docBin, 'docker'), `#!/usr/bin/env bash
+printf '%s\\n' "$*" >> ${JSON.stringify(docLog)}
+if [[ "$1" == inspect ]]; then
+  state="$(cat ${JSON.stringify(stateFile)})"
+  [[ -n "$state" ]] || exit 1
+  printf '%s\\n' "$state"
+fi
+`);
+    await writeExec(join(appBin, 'apptainer'), `#!/usr/bin/env bash
+printf '%s\\n' "$*" >> ${JSON.stringify(appLog)}
+`);
+
+    const docEnv = { PATH: `${docBin}:${cleanBin}`, PASEO_PASSWORD: 'pw' };
+    const appEnv = { PATH: `${appBin}:${cleanBin}`, PC_GPU: '0' };
+
+    // 1. Base build/sync uses paseo-box:local and never touches my-paseo-box:local.
+    assert.equal(spawnSync(join(baseBox, 'build.sh'), ['build'], { env: docEnv, encoding: 'utf8' }).status, 0);
+    assert.equal(spawnSync(join(baseBox, 'build.sh'), ['sync'], { env: docEnv, encoding: 'utf8' }).status, 0);
+    const baseBuildLog = await readFile(docLog, 'utf8');
+    assert.match(baseBuildLog, /build -t paseo-box:local /);
+    assert.match(baseBuildLog, /pull ghcr\.io\/vadmbertr\/paseo-container:latest/);
+    assert.match(baseBuildLog, /tag ghcr\.io\/vadmbertr\/paseo-container:latest paseo-box:local/);
+    assert.doesNotMatch(baseBuildLog, /my-paseo-box:local/);
+
+    // 2. Personal build/sync uses my-paseo-box:local and never touches paseo-box:local.
+    await writeFile(docLog, '');
+    assert.equal(spawnSync(join(personalBox, 'build.sh'), ['build'], { env: docEnv, encoding: 'utf8' }).status, 0);
+    assert.equal(spawnSync(join(personalBox, 'build.sh'), ['sync'], { env: docEnv, encoding: 'utf8' }).status, 0);
+    const personalBuildLog = await readFile(docLog, 'utf8');
+    assert.match(personalBuildLog, /build -t my-paseo-box:local /);
+    assert.match(personalBuildLog, /pull ghcr\.io\/vadmbertr\/my-paseo-container:latest/);
+    assert.match(personalBuildLog, /tag ghcr\.io\/vadmbertr\/my-paseo-container:latest my-paseo-box:local/);
+    assert.doesNotMatch(personalBuildLog, /(^| )paseo-box:local/);
+
+    // 3. Docker start uses matching image, container name, and XERJ volume, while respecting PC_IMAGE.
+    await writeFile(stateFile, '');
+    await writeFile(docLog, '');
+    assert.equal(spawnSync(join(baseBox, 'pc'), ['start'], { env: docEnv, encoding: 'utf8' }).status, 0);
+    assert.equal(spawnSync(join(personalBox, 'pc'), ['start'], { env: docEnv, encoding: 'utf8' }).status, 0);
+    assert.equal(
+      spawnSync(join(personalBox, 'pc'), ['start'], { env: { ...docEnv, PC_IMAGE: 'custom/image:dev' }, encoding: 'utf8' }).status,
+      0,
+    );
+    const startLog = await readFile(docLog, 'utf8');
+    assert.match(startLog, /run -d --name paseo .* -v paseo-box-xerj:\/home\/paseo\/\.local\/share\/xerj:rw .* paseo-box:local/);
+    assert.match(startLog, /run -d --name my-paseo .* -v my-paseo-box-xerj:\/home\/paseo\/\.local\/share\/xerj:rw .* my-paseo-box:local/);
+    assert.match(startLog, /run -d --name my-paseo .* custom\/image:dev/);
+
+    // 4. Login harnesses: base rejects codex/agy; personal accepts codex/agy/vibe/opencode and refreshes providers.
+    await writeFile(stateFile, 'running');
+    let res = spawnSync(join(baseBox, 'pc'), ['login', 'codex'], { env: docEnv, encoding: 'utf8' });
+    assert.notEqual(res.status, 0);
+    assert.match(res.stderr, /Unknown harness 'codex' \(options: opencode, vibe\)/);
+    res = spawnSync(join(baseBox, 'pc'), ['login', 'agy'], { env: docEnv, encoding: 'utf8' });
+    assert.notEqual(res.status, 0);
+
+    await writeFile(docLog, '');
+    for (const harness of ['codex', 'agy', 'vibe', 'opencode']) {
+      res = spawnSync(join(personalBox, 'pc'), ['login', harness], { env: docEnv, encoding: 'utf8' });
+      assert.equal(res.status, 0, `${harness}: ${res.stderr}`);
+    }
+    const loginLog = await readFile(docLog, 'utf8');
+    assert.match(loginLog, /--user paseo my-paseo codex login --device-auth/);
+    assert.match(loginLog, /refreshProvidersSnapshot[\s\S]* -- codex/);
+    assert.match(loginLog, /--user paseo my-paseo env SSH_CONNECTION=1 agy/);
+    assert.match(loginLog, /refreshProvidersSnapshot[\s\S]* -- antigravity/);
+    assert.match(loginLog, /refreshProvidersSnapshot[\s\S]* -- vibe/);
+    assert.match(loginLog, /refreshProvidersSnapshot[\s\S]* -- opencode/);
+
+    // 5. Apptainer exec passes CODEX_HOME only in the personal variant and honors PC_SIF.
+    const customSif = join(dir, 'override.sif');
+    await writeFile(customSif, 'sif');
+    const baseRun = join(dir, 'run-base');
+    const persRun = join(dir, 'run-pers');
+    await mkdir(baseRun, { recursive: true });
+    await mkdir(persRun, { recursive: true });
+    await writeFile(join(baseRun, 'daemon.pid'), `${process.pid}\n`);
+    await writeFile(join(persRun, 'daemon.pid'), `${process.pid}\n`);
+
+    await writeFile(appLog, '');
+    res = spawnSync(join(baseBox, 'pc'), ['paseo', 'ls'], {
+      env: { ...appEnv, PC_SIF: customSif, PC_RUNTIME_DIR: baseRun },
+      encoding: 'utf8',
+    });
+    assert.equal(res.status, 0, res.stderr);
+    const baseAppLog = await readFile(appLog, 'utf8');
+    assert.match(baseAppLog, new RegExp(customSif.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+    assert.doesNotMatch(baseAppLog, /CODEX_HOME/);
+
+    await writeFile(appLog, '');
+    res = spawnSync(join(personalBox, 'pc'), ['paseo', 'ls'], {
+      env: { ...appEnv, PC_SIF: customSif, PC_RUNTIME_DIR: persRun },
+      encoding: 'utf8',
+    });
+    assert.equal(res.status, 0, res.stderr);
+    const persAppLog = await readFile(appLog, 'utf8');
+    assert.match(persAppLog, /--env CODEX_HOME=\/home\/paseo\/\.codex/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('config/sync seeds fresh and existing homes cleanly across two runs, with optional sync.local', async () => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'pc-sync-test-')));
+  try {
+    // 1. Base config/sync (without sync.local): two runs on a fresh home preserve user edits and avoid duplicates.
+    const baseCfgSrc = join(dir, 'base-cfg');
+    await cp(join(REPO, 'config'), baseCfgSrc, { recursive: true });
+    await rm(join(baseCfgSrc, 'sync.local'), { force: true });
+
+    const home1 = join(dir, 'home-base');
+    const env1 = {
+      PATH: BASE_PATH,
+      HOME: home1,
+      PASEO_HOME: join(home1, '.paseo'),
+      XDG_CONFIG_HOME: join(home1, '.config'),
+      XDG_DATA_HOME: join(home1, '.local', 'share'),
+    };
+    let res = spawnSync('bash', [join(baseCfgSrc, 'sync')], { env: env1, encoding: 'utf8' });
+    assert.equal(res.status, 0, res.stderr);
+
+    // Customize user files and Paseo config, then run sync a second time.
+    await writeFile(join(home1, '.config', 'opencode', 'AGENTS.md'), '# user custom agents\n');
+    const paseoCfgPath1 = join(home1, '.paseo', 'config.json');
+    const cfg1 = JSON.parse(await readFile(paseoCfgPath1, 'utf8'));
+    const initialProfileCount = cfg1.daemon.agentProfiles.length;
+    cfg1.daemon.appendSystemPrompt += '\n\nUser custom rule.';
+    cfg1.daemon.agentProfiles.push({ id: 'user-custom', name: 'Custom', provider: 'vibe', model: 'custom' });
+    await writeFile(paseoCfgPath1, JSON.stringify(cfg1, null, 2));
+
+    res = spawnSync('bash', [join(baseCfgSrc, 'sync')], { env: env1, encoding: 'utf8' });
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(await readFile(join(home1, '.config', 'opencode', 'AGENTS.md'), 'utf8'), '# user custom agents\n');
+    const cfg1After = JSON.parse(await readFile(paseoCfgPath1, 'utf8'));
+    assert.equal(cfg1After.daemon.agentProfiles.length, initialProfileCount + 1);
+    assert.ok(cfg1After.daemon.agentProfiles.some((p) => p.id === 'user-custom'));
+    const paragraphs1 = cfg1After.daemon.appendSystemPrompt.split('\n\n');
+    assert.equal(paragraphs1.at(-1), 'User custom rule.');
+    assert.equal(new Set(paragraphs1).size, paragraphs1.length);
+
+    // 2. Existing home with overlay sync.local: migrates legacy entries, preserves user edits, idempotent on second run.
+    const overlayCfgSrc = join(dir, 'overlay-cfg');
+    await cp(baseCfgSrc, overlayCfgSrc, { recursive: true });
+    await mkdir(join(overlayCfgSrc, 'codex'), { recursive: true });
+    await mkdir(join(overlayCfgSrc, 'antigravity'), { recursive: true });
+    await mkdir(join(overlayCfgSrc, 'paseo-ecologits'), { recursive: true });
+    await writeFile(join(overlayCfgSrc, 'codex', 'AGENTS.md'), '# codex seed\n');
+    await writeFile(join(overlayCfgSrc, 'antigravity', 'GEMINI.md'), '# agy seed\n');
+    await writeFile(join(overlayCfgSrc, 'paseo-ecologits', 'models.json'), '{"models":{}}\n');
+    await writeFile(
+      join(overlayCfgSrc, 'sync.local'),
+      `
+codex="\${CODEX_HOME:-\$HOME/.codex}"
+agy="\$HOME/.gemini/config"
+ecologits_cfg="\${XDG_CONFIG_HOME:-\$HOME/.config}/paseo-ecologits"
+mkdir -p "\$codex" "\$agy/skills" "\$ecologits_cfg"
+cp -an "\$src/paseo-ecologits/models.json" "\$ecologits_cfg/"
+cp -an "\$src/codex/AGENTS.md" "\$codex/"
+cp -an "\$src/antigravity/GEMINI.md" "\$agy/"
+cp -an "\$src/antigravity/GEMINI.md" "\$HOME/.gemini/"
+cp -an "\$src/skills/." "\$agy/skills/"
+merge "\$agy/mcp_config.json" '.mcpServers.xerj //= {command:"/usr/local/bin/pc-xerj",args:["mcp"]}'
+if [[ -e "\$PASEO_HOME/config.json" ]]; then
+  merge "\$PASEO_HOME/config.json" '
+    (if (.daemon.appendSystemPrompt | type) == "string" then
+      .daemon.appendSystemPrompt |= (split("\\n\\n") | map(select(. != "LEGACY_PERSONAL_PROMPT")) | join("\\n\\n"))
+    else . end) |
+    (if (.daemon.agentProfiles | type) == "array" then
+      (\$defaults[0].daemon.agentProfiles | INDEX(.id)) as \$defaultProfiles |
+      .daemon.agentProfiles |= map(
+        if .id == "pc-orchestrator" and .provider == "codex" and .model == "gpt-6.2-sol" and (.modeId == null or .modeId == "full-access")
+        then \$defaultProfiles["pc-orchestrator"]
+        else . end
+      )
+    else . end)
+  ' --slurpfile defaults "\$src/paseo/defaults.json"
+fi
+`,
+    );
+
+    const home2 = join(dir, 'home-existing');
+    await mkdir(join(home2, '.paseo'), { recursive: true });
+    await mkdir(join(home2, '.codex'), { recursive: true });
+    await writeFile(join(home2, '.codex', 'AGENTS.md'), '# user codex notes\n');
+    await writeFile(
+      join(home2, '.paseo', 'config.json'),
+      JSON.stringify({
+        daemon: {
+          appendSystemPrompt: 'LEGACY_PERSONAL_PROMPT\n\nKeep my personal note.',
+          agentProfiles: [
+            { id: 'pc-orchestrator', provider: 'codex', model: 'gpt-6.2-sol' },
+            { id: 'pc-fixer', provider: 'vibe', model: 'user-chosen', modeId: 'ask' },
+          ],
+        },
+      }),
+    );
+    const env2 = {
+      PATH: BASE_PATH,
+      HOME: home2,
+      PASEO_HOME: join(home2, '.paseo'),
+      XDG_CONFIG_HOME: join(home2, '.config'),
+      XDG_DATA_HOME: join(home2, '.local', 'share'),
+    };
+    res = spawnSync('bash', [join(overlayCfgSrc, 'sync')], { env: env2, encoding: 'utf8' });
+    assert.equal(res.status, 0, res.stderr);
+
+    const firstSnap = await readFile(join(home2, '.paseo', 'config.json'), 'utf8');
+    const cfg2 = JSON.parse(firstSnap);
+    assert.doesNotMatch(cfg2.daemon.appendSystemPrompt, /LEGACY_PERSONAL_PROMPT/);
+    assert.match(cfg2.daemon.appendSystemPrompt, /Keep my personal note\.$/);
+    const orch = cfg2.daemon.agentProfiles.find((p) => p.id === 'pc-orchestrator');
+    assert.equal(orch.provider, 'router');
+    assert.equal(orch.modeId, 'router');
+    const fixer = cfg2.daemon.agentProfiles.find((p) => p.id === 'pc-fixer');
+    assert.equal(fixer.model, 'user-chosen');
+    assert.equal(fixer.modeId, 'ask');
+    assert.equal(await readFile(join(home2, '.codex', 'AGENTS.md'), 'utf8'), '# user codex notes\n');
+    assert.equal(await readFile(join(home2, '.gemini', 'config', 'GEMINI.md'), 'utf8'), '# agy seed\n');
+    const agyMcp = JSON.parse(await readFile(join(home2, '.gemini', 'config', 'mcp_config.json'), 'utf8'));
+    assert.deepEqual(agyMcp.mcpServers.xerj, { command: '/usr/local/bin/pc-xerj', args: ['mcp'] });
+
+    // Second run must be completely idempotent and leave no duplicate entries.
+    res = spawnSync('bash', [join(overlayCfgSrc, 'sync')], { env: env2, encoding: 'utf8' });
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(await readFile(join(home2, '.paseo', 'config.json'), 'utf8'), firstSnap);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

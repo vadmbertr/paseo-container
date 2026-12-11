@@ -46,7 +46,9 @@ export const ROUTER_CAPABILITIES = [
 
 const ROUTER_THINKING_OPTIONS = [
   { id: 'low', label: 'Low' },
+  { id: 'medium', label: 'Medium' },
   { id: 'high', label: 'High' },
+  { id: 'xhigh', label: 'Extra High' },
   { id: 'max', label: 'Max' },
 ];
 
@@ -941,7 +943,7 @@ export function createRouterEngine({
           }
 
           const mode = childMode(null, provider, access);
-          if (provider === 'vibe') {
+          if (provider === 'antigravity' || provider === 'vibe') {
             const modeErr = await unavailableMode(client, provider, session.cwd, mode, access, catalogMs);
             if (modeErr) {
               skipNotes.push(modeErr);

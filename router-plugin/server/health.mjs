@@ -12,9 +12,14 @@ export function defaultHealthPath(env = process.env) {
 
 function credentialFilesForProvider(provider, env = process.env) {
   const home = env.HOME?.trim() || homedir();
+  const codexHome = env.CODEX_HOME?.trim() || join(home, '.codex');
   const vibeHome = env.VIBE_HOME?.trim() || join(home, '.vibe');
   const xdgConfig = env.XDG_CONFIG_HOME?.trim() || join(home, '.config');
   switch (provider) {
+    case 'codex':
+      return [join(codexHome, 'auth.json'), join(codexHome, 'config.toml')];
+    case 'antigravity':
+      return [join(home, '.gemini', 'config', 'config.json'), join(home, '.config', 'antigravity')];
     case 'vibe':
       return [join(vibeHome, '.env'), join(vibeHome, 'config.toml')];
     case 'opencode':

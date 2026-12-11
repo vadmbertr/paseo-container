@@ -59,10 +59,16 @@ jq -n --rawfile orchestrator "$config_dir/paseo/orchestrator.md" \
             model: ($router.defaultRole // "orchestrator"),
             modeId: ($router.defaultMode // "orchestrator"),
             orchestratorPrompt: $orchestrator,
-            orchestratorModes: {
-                opencode: orch("opencode"; { modeId: "orchestrator", options: { auto_accept: true } }),
-                vibe: orch("vibe"; { modeId: "auto-approve", options: { auto_accept: true } })
-            }
+            orchestratorModes: (
+                {
+                    opencode: orch("opencode"; { modeId: "orchestrator", options: { auto_accept: true } }),
+                    vibe: orch("vibe"; { modeId: "auto-approve", options: { auto_accept: true } })
+                } + (
+                    ["codex", "antigravity"]
+                    | map(select(route_for(.).model) | { key: ., value: orch(.; { modeId: "full-access" }) })
+                    | from_entries
+                )
+            )
         }
     }
 ' >"$PASEO_TUI_CONFIG_DIR/config.json"

@@ -3,11 +3,27 @@ set -euo pipefail
 
 BOX="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 
-IMAGE="${PC_IMAGE:-paseo-box:local}"
+DEFAULT_LOCAL_IMAGE="paseo-box:local"
+DEFAULT_NAME="paseo"
+DEFAULT_XERJ_VOLUME="paseo-box-xerj"
+DEFAULT_LOGIN_HARNESSES="opencode vibe"
+if [[ -f "$BOX/box.env" ]]; then
+    # shellcheck source=/dev/null
+    source "$BOX/box.env"
+fi
+
+IMAGE="${PC_IMAGE:-$DEFAULT_LOCAL_IMAGE}"
 SIF="${PC_SIF:-$BOX/paseo-box.sif}"
-NAME="${PC_NAME:-paseo}"
-XERJ_VOLUME="${PC_XERJ_VOLUME:-paseo-box-xerj}"
+NAME="${PC_NAME:-$DEFAULT_NAME}"
+XERJ_VOLUME="${PC_XERJ_VOLUME:-$DEFAULT_XERJ_VOLUME}"
 RUNTIME=""
+
+has_login_harness() {
+    case " $DEFAULT_LOGIN_HARNESSES " in
+        *" $1 "*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
 
 APPTAINER_RUN_DIR="${PC_RUNTIME_DIR:-${XDG_RUNTIME_DIR:-/tmp}/paseo-box-$(id -u)-${NAME}}"
 APPTAINER_SOCK_DIR="$APPTAINER_RUN_DIR/sock"
@@ -139,6 +155,9 @@ apptainer_build_args() {
         --env XDG_CACHE_HOME=/home/paseo/.cache
         --env SHELL=/bin/zsh
     )
+    if has_login_harness codex; then
+        apptainer_args+=(--env CODEX_HOME=/home/paseo/.codex)
+    fi
 }
 
 apptainer_run() {
@@ -546,11 +565,23 @@ case "${1:-}" in
         ;;
     login)
         # Interactive harness authentication; credentials persist under /home/paseo.
-        case "${2:-}" in
+        harness="${2:-}"
+        login_usage="${DEFAULT_LOGIN_HARNESSES// /|}"
+        login_opts="${DEFAULT_LOGIN_HARNESSES// /, }"
+        if [[ -z "$harness" ]]; then
+            echo "Usage: ./pc login $login_usage" >&2
+            exit 1
+        fi
+        if ! has_login_harness "$harness"; then
+            echo "Unknown harness '$harness' (options: $login_opts)" >&2
+            exit 1
+        fi
+        case "$harness" in
             opencode) login_cmd=(opencode auth login); login_provider=opencode ;;
+            codex) login_cmd=(codex login --device-auth); login_provider=codex ;;
+            agy) login_cmd=(env SSH_CONNECTION=1 agy); login_provider=antigravity ;;
             vibe) login_cmd=(vibe-acp --setup); login_provider=vibe ;;
-            '') echo "Usage: ./pc login opencode|vibe" >&2; exit 1 ;;
-            *) echo "Unknown harness '$2' (options: opencode, vibe)" >&2; exit 1 ;;
+            *) echo "Unknown harness '$harness' (options: $login_opts)" >&2; exit 1 ;;
         esac
         require_running
         if [[ "$RUNTIME" == docker ]]; then
@@ -580,7 +611,8 @@ case "${1:-}" in
         fi
         ;;
     help|-h|--help)
-        cat <<'EOF'
+        login_usage="${DEFAULT_LOGIN_HARNESSES// /|}"
+        cat <<EOF
 Usage: ./pc [--theme NAME] [--opaque]
        ./pc tui [TUI OPTIONS]
        ./pc <management command>
@@ -598,7 +630,7 @@ Management commands:
   logs      Follow daemon logs
   shell     Interactive zsh in /workspace
   paseo     Run a Paseo administration or diagnostic command
-  login     Interactive harness login: ./pc login opencode|vibe
+  login     Interactive harness login: ./pc login ${login_usage}
   index     XERJ autoindex: ./pc index [PATH] [PREFIX]
 
 Environment: PC_IMAGE (Docker), PC_SIF (Apptainer, default ./paseo-box.sif),
@@ -610,7 +642,7 @@ auto), PC_RUNTIME_DIR (Apptainer local sockets/logs/PID dir).
 First start requires PASEO_PASSWORD in secrets.env. No browser or published
 port is needed.
 After editing secrets.env or dirs.txt:
-  Docker:    ./pc stop && docker rm paseo && ./pc start
+  Docker:    ./pc stop && docker rm ${DEFAULT_NAME} && ./pc start
   Apptainer: ./pc restart
 EOF
         ;;

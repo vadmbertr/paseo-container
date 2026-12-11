@@ -10,7 +10,7 @@ import {
   rankAlanCompactorModels,
   resetAlanCacheForTest,
 } from '../server/alan-compactor.mjs';
-import { ROUTER_FRONT_LABEL, ROUTER_ROLE_LABEL } from '../server/core.mjs';
+import { applyAntigravityXerjHint, ROUTER_FRONT_LABEL, ROUTER_ROLE_LABEL } from '../server/core.mjs';
 import { classifyFailure, parseRetryAfterMs } from '../server/errors.mjs';
 import { createHealthStore } from '../server/health.mjs';
 import { createRouterEngine } from '../server/provider.mjs';
@@ -333,7 +333,7 @@ test('router provider exposes only orchestrator model with special router mode a
     });
     assert.ok(events.some((e) => e.type === 'session.ready' && e.requestId === 'open-1'));
     assert.equal(events.findLast((e) => e.type === 'session.config').config.mode, 'orchestrator');
-    assert.deepEqual(cat.catalog.models[0].thinkingOptions.map((o) => o.id), ['low', 'high', 'max']);
+    assert.deepEqual(cat.catalog.models[0].thinkingOptions.map((o) => o.id), ['low', 'medium', 'high', 'xhigh', 'max']);
     assert.equal(routedModel(), 'vibe/zai-glm-5-3 (high)');
 
     const waitTurnDone = () => new Promise((resolve) => {
@@ -1007,5 +1007,62 @@ test('manual compaction blocks dispatch, can be canceled, and leaves the origina
     release();
   } finally {
     await engine.close();
+  }
+});
+
+test('shared router supports Codex and Antigravity quota pools, credentials, and Antigravity XERJ hook', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'paseo-router-shared-'));
+  try {
+    let clock = 1_700_000_000_000;
+    const routes = {
+      quotaPools: {
+        codex: [{ provider: 'codex' }],
+        'google-gemini': [{ provider: 'antigravity', modelPrefix: 'gemini-' }],
+        'google-anthropic': [{ provider: 'antigravity', modelPrefix: 'claude-' }],
+      },
+    };
+    const codexHome = join(dir, 'codex');
+    const agyHome = join(dir, 'home');
+    const env = { HOME: agyHome, CODEX_HOME: codexHome };
+    const store = createHealthStore({ filePath: join(dir, 'health.json'), now: () => clock, env });
+
+    await store.recordFailure(
+      routes,
+      { provider: 'antigravity', model: 'gemini-4-neon' },
+      classifyFailure({ message: 'quota exhausted' }),
+    );
+    assert.equal((await store.isCandidateBlocked(routes, { provider: 'antigravity', model: 'gemini-4-hydrogen' })).scopeKey, 'pool:google-gemini');
+    assert.equal((await store.isCandidateBlocked(routes, { provider: 'antigravity', model: 'claude-sonnet-5-5' })).blocked, false);
+
+    // Fallback quota pools work even without explicit quotaPools entries.
+    await store.recordFailure(
+      {},
+      { provider: 'antigravity', model: 'claude-sonnet-5-5' },
+      classifyFailure({ message: 'quota exhausted' }),
+    );
+    assert.equal((await store.isCandidateBlocked({}, { provider: 'antigravity', model: 'claude-opus-5-5' })).scopeKey, 'pool:google-anthropic');
+
+    // Auth cooldown on codex clears once credential file changes.
+    await store.recordFailure(
+      routes,
+      { provider: 'codex', model: 'gpt-6.2-sol' },
+      classifyFailure({ message: '401 Unauthorized' }),
+    );
+    assert.equal((await store.isCandidateBlocked(routes, { provider: 'codex', model: 'gpt-6.2-sol' })).blocked, true);
+    const { mkdir } = await import('node:fs/promises');
+    await mkdir(codexHome, { recursive: true });
+    await writeFile(join(codexHome, 'auth.json'), '{"token":"fresh"}');
+    assert.equal((await store.isCandidateBlocked(routes, { provider: 'codex', model: 'gpt-6.2-sol' })).blocked, false);
+
+    // Antigravity XERJ hint injects guidance only for Antigravity and avoids duplicates.
+    assert.equal(applyAntigravityXerjHint({ provider: 'opencode', appendSystemPrompt: [] }), undefined);
+    const agy = applyAntigravityXerjHint({ provider: 'antigravity', appendSystemPrompt: ['Existing'] });
+    assert.equal(agy.appendSystemPrompt.length, 2);
+    assert.match(agy.appendSystemPrompt[1], /xerj_map/);
+    assert.equal(applyAntigravityXerjHint({ provider: 'antigravity', appendSystemPrompt: agy.appendSystemPrompt }), undefined);
+    const pluginSource = await readFile(resolve(import.meta.dirname, '../index.server.ts'), 'utf8');
+    assert.match(pluginSource, /addHook\("agent\.open\.before"[\s\S]*applyAntigravityXerjHint/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
   }
 });
