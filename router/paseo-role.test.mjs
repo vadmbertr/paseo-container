@@ -4,6 +4,7 @@ import { alanParamScore } from '../router-plugin/server/core.mjs';
 import { launchRole } from './paseo-role.mjs';
 
 const modeLists = {
+  opencode: [{ id: 'build' }, { id: 'plan' }, { id: 'orchestrator' }],
   vibe: [
     { id: 'ask' },
     { id: 'accept-edits' },
@@ -11,11 +12,14 @@ const modeLists = {
   ],
 };
 
+const checksCatalog = (provider) => ['vibe', 'antigravity'].includes(provider);
+
 function fixture(parentProvider, parentMode, provider, mode, selector = 'test', parentOptions) {
   const parent = {
     id: 'parent', provider: parentProvider, currentModeId: parentMode,
     workspaceId: 'workspace', cwd: '/workspace/project',
     ...(parentOptions ? { options: parentOptions } : {}),
+    availableModes: modeLists[parentProvider],
   };
   const calls = [];
   const client = {
@@ -64,29 +68,29 @@ for (const [parent, parentMode, child, requested, expected, options] of [
     assert.deepEqual(await launch(), { agentId: 'child', provider: child, model: 'model' });
     assert.deepEqual(calls, [
       ['catalog', child],
-      ...(modeLists[child] ? [['modes', child, '/workspace/project']] : []),
+      ...(checksCatalog(child) ? [['modes', child, '/workspace/project']] : []),
       ['create', expected, child === 'opencode' && parentMode === 'custom' ? { auto_accept: false } : (options ?? { auto_accept: false })],
       ['send', 'child', 'bounded task', { sourceAgentId: 'parent' }],
     ]);
   });
 }
 
-for (const [child, fullMode, fullOptions, planMode, planOptions] of [
-  ['opencode', 'orchestrator', { auto_accept: true }, 'plan', { auto_accept: false }],
-  ['vibe', 'auto-approve', { auto_accept: true }, 'ask', { auto_accept: false }],
+for (const [child, attendedMode, attendedOptions, planMode, planOptions] of [
+  ['opencode', 'build', { auto_accept: false }, 'plan', { auto_accept: false }],
+  ['vibe', 'accept-edits', { auto_accept: false }, 'ask', { auto_accept: false }],
 ]) {
-  test(`the orchestrator route activates full access and shared instructions on ${child}`, async () => {
+  test(`the orchestrator route preserves attended build permissions on ${child}`, async () => {
     const { calls, launch } = fixture('opencode', 'build', child, 'build', 'orchestrator');
     await launch();
     assert.deepEqual(calls.slice(0, -1), [
       ['catalog', child],
-      ...(modeLists[child] ? [['modes', child, '/workspace/project']] : []),
-      ['create', fullMode, fullOptions],
+      ...(checksCatalog(child) ? [['modes', child, '/workspace/project']] : []),
+      ['create', attendedMode, attendedOptions],
     ]);
     const [operation, childId, task] = calls.at(-1);
     assert.equal(operation, 'send');
     assert.equal(childId, 'child');
-    assert.equal(task, 'Read /opt/paseo-box-config/paseo/orchestrator.md and follow it for this session.\n\nbounded task');
+    assert.equal(task, 'Read /opt/paseo-box-config/paseo/orchestrator.md and follow it for this session, subject to the current permission mode.\n\nKeep the permission settings selected by the parent for this session.\n\nbounded task');
   });
 
   test(`the orchestrator route keeps plan mode attended on ${child}`, async () => {
@@ -94,13 +98,13 @@ for (const [child, fullMode, fullOptions, planMode, planOptions] of [
     await launch();
     assert.deepEqual(calls.slice(0, -1), [
       ['catalog', child],
-      ...(modeLists[child] ? [['modes', child, '/workspace/project']] : []),
+      ...(checksCatalog(child) ? [['modes', child, '/workspace/project']] : []),
       ['create', planMode, planOptions],
     ]);
     const [operation, childId, task] = calls.at(-1);
     assert.equal(operation, 'send');
     assert.equal(childId, 'child');
-    assert.equal(task, 'Read /opt/paseo-box-config/paseo/orchestrator.md and follow it for this session, subject to the current permission mode.\n\nbounded task');
+    assert.equal(task, 'Read /opt/paseo-box-config/paseo/orchestrator.md and follow it for this session, subject to the current permission mode.\n\nKeep the permission settings selected by the parent for this session.\n\nbounded task');
   });
 
   test(`Plan cannot launch a build child on ${child}`, async () => {
@@ -116,15 +120,15 @@ for (const [parent, parentMode, parentOptions] of [
   ['vibe', 'auto-approve', { auto_accept: true }],
 ]) {
   for (const [child, expectedMode, expectedOptions] of [
-    ['opencode', 'build', { auto_accept: false }],
-    ['vibe', 'accept-edits', { auto_accept: false }],
+    ['opencode', 'orchestrator', { auto_accept: true }],
+    ['vibe', 'auto-approve', { auto_accept: true }],
   ]) {
-    test(`full-access parent ${parent}/${parentMode} delegates attended build child on ${child}`, async () => {
+    test(`full-access parent ${parent}/${parentMode} delegates unattended build child on ${child}`, async () => {
       const { calls, launch } = fixture(parent, parentMode, child, 'build', 'fixer', parentOptions);
       await launch();
       assert.deepEqual(calls, [
         ['catalog', child],
-        ...(modeLists[child] ? [['modes', child, '/workspace/project']] : []),
+        ['modes', child, '/workspace/project'],
         ['create', expectedMode, expectedOptions],
         ['send', 'child', 'bounded task', { sourceAgentId: 'parent' }],
       ]);
@@ -190,7 +194,7 @@ for (const [child, overrides] of [
   ['vibe', { options: { auto_accept: false } }],
 ]) {
   test(`rejects a full-access orchestrator child on ${child} with ${JSON.stringify(overrides)}`, async () => {
-    const { calls, client, launch } = fixture('opencode', 'build', child, 'build', 'orchestrator');
+    const { calls, client, launch } = fixture('opencode', 'orchestrator', child, 'build', 'orchestrator', { auto_accept: true });
     const createAgent = client.createAgent;
     client.createAgent = async (config) => ({ ...await createAgent(config), ...overrides });
     await assert.rejects(launch(), /Created agent did not match the requested route.*No prompt sent; inspect Paseo/);
@@ -199,7 +203,7 @@ for (const [child, overrides] of [
 }
 
 test('rejects an attended Vibe child that Paseo reports with auto_accept true', async () => {
-  const { calls, client, launch } = fixture('opencode', 'orchestrator', 'vibe', 'build', 'fixer', { auto_accept: true });
+  const { calls, client, launch } = fixture('opencode', 'orchestrator', 'vibe', 'build', 'fixer', { auto_accept: false });
   const createAgent = client.createAgent;
   client.createAgent = async (config) => ({ ...await createAgent(config), options: { auto_accept: true } });
   await assert.rejects(launch(), /Created agent did not match the requested route.*No prompt sent; inspect Paseo/);
@@ -265,4 +269,25 @@ test('alan/* falls through to Mistral candidates when Alan has no chat models', 
     { provider: 'opencode', model: 'mistral/mistral-small-latest' },
   );
   assert.deepEqual(await launch(), { agentId: 'child', provider: 'opencode', model: 'mistral/mistral-small-latest' });
+});
+
+test('unattended planning skips a provider that cannot enforce read-only access', async () => {
+  const { calls, candidates, launch } = fixture('opencode', 'orchestrator', 'vibe', 'plan', 'explorer', { auto_accept: true });
+  candidates.push({ provider: 'opencode', model: 'model' });
+  assert.equal((await launch()).provider, 'opencode');
+  assert.deepEqual(calls.slice(0, -1), [
+    ['catalog', 'vibe'],
+    ['catalog', 'opencode'],
+    ['modes', 'opencode', '/workspace/project'],
+    ['create', 'plan', { auto_accept: true, permission: { edit: 'deny', bash: 'deny', task: 'deny', repo_clone: 'deny' } }],
+  ]);
+  assert.match(calls.at(-1)[2], /read-only planning task/);
+});
+
+test('rejects an unattended plan that lost its enforced read-only options', async () => {
+  const { calls, client, launch } = fixture('opencode', 'orchestrator', 'opencode', 'plan', 'explorer', { auto_accept: true });
+  const create = client.createAgent;
+  client.createAgent = async (config) => ({ ...await create(config), options: { auto_accept: true } });
+  await assert.rejects(launch(), /No prompt sent/);
+  assert.equal(calls.some(([operation]) => operation === 'send'), false);
 });

@@ -10,9 +10,22 @@ export const DEFAULT_COOLDOWNS = {
   transient: 60_000,
 };
 
+export function transientRetryCount(routes) {
+  const count = routes?.router?.recovery?.transientRetries;
+  return Number.isSafeInteger(count) && count >= 0 ? count : 5;
+}
+
+export function summarizeRetryError(error) {
+  const reason = [error.code, error.message, error.diagnostic].filter((value) => typeof value === 'string').join(' ');
+  const status = /\b(?:HTTP(?: status)?\s+|status(?: code)?[\s:=]+)([45]\d\d)\b/i.exec(reason)?.[1];
+  if (status) return `HTTP ${status}`;
+  const known = /\b(?:ECONNRESET|ETIMEDOUT|EPIPE|socket hang up|connection reset|stream disconnected|service unavailable|bad gateway|gateway timeout|overloaded|internal server error|rate limit|temporarily unavailable|unexpected EOF)\b/i.exec(reason);
+  return known?.[0] ?? 'provider reported a transient error';
+}
+
 export function parseRetryAfterMs(text, now = Date.now()) {
   if (typeof text !== 'string' || !text) return undefined;
-  const rel = /(?:retry[- ]after|try again in|reset(?:s)? in|wait)\s*(?:about\s*)?(\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|sec|secs|seconds?|m|min|mins|minutes?|h|hr|hrs|hours?)\b/i.exec(text);
+  const rel = /(?:retry[- ]after|try again in|reset(?:s)? in|wait)\s*:?\s*(?:about\s*)?(\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|sec|secs|seconds?|m|min|mins|minutes?|h|hr|hrs|hours?)\b/i.exec(text);
   if (rel) {
     const amount = Number(rel[1]);
     const unit = rel[2].toLowerCase();
@@ -20,6 +33,13 @@ export function parseRetryAfterMs(text, now = Date.now()) {
     if (unit.startsWith('ms') || unit.startsWith('milli')) ms = amount;
     else if (unit.startsWith('m')) ms = amount * 60_000;
     else if (unit.startsWith('h')) ms = amount * 3_600_000;
+    if (Number.isFinite(ms) && ms > 0) {
+      return Math.min(MAX_COOLDOWN_MS, Math.max(MIN_COOLDOWN_MS, Math.round(ms)));
+    }
+  }
+  const header = /\bretry-after:\s*(\d+\b|[A-Za-z]{3},[^|;\r\n]*?\bGMT\b)/i.exec(text)?.[1];
+  if (header) {
+    const ms = /^\d+$/.test(header) ? Number(header) * 1000 : Date.parse(header) - now;
     if (Number.isFinite(ms) && ms > 0) {
       return Math.min(MAX_COOLDOWN_MS, Math.max(MIN_COOLDOWN_MS, Math.round(ms)));
     }
@@ -64,6 +84,7 @@ export function classifyFailure({ message = '', code = '', diagnostic = '', canc
       kind: 'rate_limit',
       retryable: true,
       scope: 'model',
+      retryAfterMs: parsedRetry,
       cooldownMs: parsedRetry ?? DEFAULT_COOLDOWNS.rate_limit,
       requiresCompaction: false,
       reason: combined || 'Rate limited',
@@ -107,6 +128,7 @@ export function classifyFailure({ message = '', code = '', diagnostic = '', canc
     kind: 'transient',
     retryable: true,
     scope: 'model',
+    retryAfterMs: parsedRetry,
     cooldownMs: parsedRetry ?? DEFAULT_COOLDOWNS.transient,
     requiresCompaction: false,
     reason: combined || 'Unexpected model/runtime failure',

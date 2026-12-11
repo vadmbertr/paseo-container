@@ -5,11 +5,19 @@ import {
   discoverAlanModelIds,
   rankAlanCompactorModels,
 } from "./server/alan-compactor.mjs";
-import { DEFAULT_ROUTES_PATH, ROUTER_FRONT_LABEL } from "./server/core.mjs";
+import { DEFAULT_ROUTES_PATH, ROUTER_FRONT_LABEL, ROUTER_ROLE_LABEL } from "./server/core.mjs";
 import { classifyFailure } from "./server/errors.mjs";
 import { createHealthStore } from "./server/health.mjs";
 import { createRouterEngine, ROUTER_PROVIDER_ID } from "./server/provider.mjs";
-import { routerCompactRpc, routerConfigureRpc, routerResetRpc, routerStatusRpc, routerSwitchRpc } from "./shared/contracts.mjs";
+import {
+  routerCancelCompactionRpc,
+  routerCompactionRpc,
+  routerCompactRpc,
+  routerConfigureRpc,
+  routerResetRpc,
+  routerStatusRpc,
+  routerSwitchRpc,
+} from "./shared/contracts.mjs";
 
 async function readRoutesSafe(routesPath: string) {
   try {
@@ -59,6 +67,18 @@ export default function contribute(server: PluginServerContext) {
     return await healthStore.reset(target);
   });
 
+  server.handle(routerCompactionRpc, ({ agentId }, { push, signal }) => {
+    const release = engine.subscribeCompaction(agentId, (event) => {
+      void push(event).catch(() => {});
+    });
+    if (signal.aborted) release();
+    else signal.addEventListener("abort", release, { once: true });
+  });
+
+  server.handle(routerCancelCompactionRpc, ({ agentId }) => ({
+    canceled: engine.cancelCompaction(agentId),
+  }));
+
   server.handle(routerCompactRpc, async (input) => {
     return await engine.compactAgent(input);
   });
@@ -89,7 +109,7 @@ export default function contribute(server: PluginServerContext) {
     }
   });
 
-  // Observe turn outcomes across ALL concrete harnesses to keep the shared quota-pool breaker accurate.
+  // The router records backing turn outcomes after any same-model retries.
   server.addHook("agent.turn.after", async ({ agent, outcome }, { paseo }) => {
     if (agent.provider === ROUTER_PROVIDER_ID) return;
 
@@ -100,6 +120,9 @@ export default function contribute(server: PluginServerContext) {
     let model: string | undefined;
     try {
       const snap = await paseo.agents.ref(agent.id).refresh();
+      const labels = snap?.agent?.labels;
+      if (agent.parentAgentId && labels?.[ROUTER_FRONT_LABEL] === agent.parentAgentId
+        && labels[ROUTER_ROLE_LABEL] === "orchestrator") return;
       model = snap?.agent?.model ?? undefined;
     } catch {
       model = undefined;

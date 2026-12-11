@@ -14,7 +14,7 @@ import {
   DEFAULT_TIMEOUT_MS,
   delegationMode,
   isFullAccess,
-  isUnattended,
+  matchesChildPermissions,
   loadRolePrompt,
   localTarget,
   matchCatalogModel,
@@ -26,6 +26,7 @@ import {
   RouteError,
   ROUTER_FRONT_LABEL,
   ROUTER_ROLE_LABEL,
+  ROLE_FINISH_KEY,
   unavailableMode,
 } from '../router-plugin/server/core.mjs';
 import { connectLocalPaseoClient } from '../router-plugin/server/daemon-client.mjs';
@@ -80,7 +81,9 @@ export async function launchRole({
   }
 
   const intent = delegationMode(parent, requested);
-  const access = selector === 'orchestrator' && intent === 'build' ? 'full-access' : intent;
+  const unattended = isFullAccess(parent)
+    || (intent === 'plan' && matchesChildPermissions(parent, 'unattended-plan'));
+  const access = unattended ? (intent === 'plan' ? 'unattended-plan' : 'full-access') : intent;
   const { path: rolePromptPath, text: rolePromptText } = await loadRolePrompt(routes, selector, routesFilePath);
   const fromRouterBacking = Boolean(parent.labels?.[ROUTER_FRONT_LABEL]);
 
@@ -130,7 +133,7 @@ export async function launchRole({
     if (!selected) continue;
 
     const mode = childMode(parent, provider, access);
-    if (provider === 'vibe') {
+    if (access === 'full-access' || access === 'unattended-plan' || provider === 'antigravity' || provider === 'vibe') {
       const error = await unavailableMode(client, provider, parent.cwd, mode, access, Math.min(ms, catalogMs));
       if (error) {
         skipNotes.push(error);
@@ -164,6 +167,7 @@ export async function launchRole({
         modeId: mode,
         ...(providerOptions ? { providerOptions } : {}),
         ...(fromRouterBacking ? { background: false } : {}),
+        metadata: { [ROLE_FINISH_KEY]: parentId },
         labels: {
           [ROUTER_ROLE_LABEL]: selector,
           ...(fromRouterBacking ? { [ROUTER_FRONT_LABEL]: parent.labels[ROUTER_FRONT_LABEL] } : {}),
@@ -190,14 +194,11 @@ export async function launchRole({
 
     const childId = child?.id;
     const validChildId = typeof childId === 'string' && AGENT_ID_RE.test(childId) && childId !== parentId;
-    const permissionMismatch = access === 'full-access'
-      ? (!isFullAccess(child) || (provider === 'vibe' && child.options?.auto_accept !== true))
-      : isUnattended(child);
     if (!validChildId || child.workspaceId !== parent.workspaceId || child.cwd !== parent.cwd
       || child.labels?.[PARENT_LABEL] !== parentId || child.provider !== provider
       || child.model !== selected.id || child.currentModeId !== mode
       || child.providerUnavailable || child.archivedAt || child.status !== 'idle'
-      || permissionMismatch
+      || !matchesChildPermissions(child, access)
       || (thinking !== undefined && (child.thinkingOptionId !== thinking
         || (child.effectiveThinkingOptionId != null && child.effectiveThinkingOptionId !== thinking)))) {
       throw new RouteError(`Created agent did not match the requested route or parent${validChildId ? ` (${childId})` : ''}. No prompt sent; inspect Paseo before retrying.`);

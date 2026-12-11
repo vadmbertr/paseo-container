@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { promisify } from 'node:util';
+import { setTimeout as delay } from 'node:timers/promises';
 import {
   compactSessionForHandover,
   DEFAULT_COMPACTOR_CANDIDATES,
@@ -20,14 +21,16 @@ import {
   isUnattended,
   loadRolePrompt,
   matchCatalogModel,
+  PARENT_LABEL,
   PROVIDERS_WITHOUT_SYSTEM_PROMPT,
   routeCandidates,
   ROUTER_FRONT_LABEL,
   ROUTER_ROLE_LABEL,
+  ROLE_FINISH_KEY,
   unavailableMode,
 } from './core.mjs';
 import { connectLocalPaseoClient } from './daemon-client.mjs';
-import { classifyFailure } from './errors.mjs';
+import { classifyFailure, parseRetryAfterMs, summarizeRetryError, transientRetryCount } from './errors.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -284,6 +287,69 @@ export function createRouterEngine({
   const sessions = new Map();
   const backingToSession = new Map();
   const childToSession = new Map();
+  const finishingRoles = new Set();
+  const compactions = new Map();
+  const compactionListeners = new Map();
+
+  function subscribeCompaction(agentId, listener) {
+    const listeners = compactionListeners.get(agentId) ?? new Set();
+    listeners.add(listener);
+    compactionListeners.set(agentId, listeners);
+    const current = compactions.get(agentId);
+    if (current?.event) listener(current.event);
+    return () => {
+      listeners.delete(listener);
+      if (!listeners.size) compactionListeners.delete(agentId);
+    };
+  }
+
+  function cancelCompaction(agentId) {
+    const operation = compactions.get(agentId);
+    if (!operation || operation.committing || operation.controller.signal.aborted) return false;
+    operation.controller.abort();
+    return true;
+  }
+
+  async function runCompaction(agentId, trigger, work) {
+    if (compactions.has(agentId)) throw new Error('Session compaction is already running.');
+    const controller = new AbortController();
+    const id = `router-compact:${randomUUID()}`;
+    const settled = Promise.withResolvers();
+    const operation = { controller, event: null, committing: false, settled: settled.promise };
+    compactions.set(agentId, operation);
+    const publish = (status, text) => {
+      operation.event = { id, agentId, trigger, status, text };
+      for (const listener of compactionListeners.get(agentId) ?? []) listener(operation.event);
+    };
+    const session = findSessionByAgentId(agentId);
+    const markTimeline = (status) => session?.emit?.({
+      type: 'timeline.item',
+      sessionId: session.id,
+      item: { id, type: 'compaction', status, trigger },
+    });
+    try {
+      publish('loading', '');
+      markTimeline('loading');
+      const result = await work({
+        signal: controller.signal,
+        onProgress: (text) => publish('loading', text),
+        commit: () => {
+          controller.signal.throwIfAborted();
+          operation.committing = true;
+        },
+      });
+      controller.signal.throwIfAborted();
+      publish('completed', result.summary ?? result.text);
+      return result;
+    } catch (error) {
+      publish(controller.signal.aborted ? 'canceled' : 'failed', operation.event?.text ?? '');
+      throw error;
+    } finally {
+      compactions.delete(agentId);
+      settled.resolve();
+      markTimeline('completed');
+    }
+  }
 
   async function getClient() {
     if (daemonClient) return daemonClient;
@@ -347,27 +413,65 @@ export function createRouterEngine({
   }
 
   async function handleChildTurnFinished(childAgent, outcome) {
-    const tracked = childToSession.get(childAgent?.id);
-    if (!tracked) return;
-    const { session, spawnedByBackingId } = tracked;
-    const currentBackingId = session.state.activeBackingAgentId;
-    if (!currentBackingId || currentBackingId === spawnedByBackingId || isBackingAgent(session, childAgent?.id)) {
-      return;
-    }
+    const childId = childAgent?.id;
+    const tracked = childToSession.get(childId);
+    const parentId = childAgent?.parentAgentId;
+    const registration = childAgent?.metadata?.[ROLE_FINISH_KEY];
+    const cliRole = registration !== undefined;
+    if (cliRole && (!parentId || registration !== parentId || finishingRoles.has(childId))) return;
 
-    // The orchestrator failed over while this child was still running; forward completion to the new backing orchestrator.
+    const session = tracked?.session ?? backingToSession.get(parentId)
+      ?? (cliRole ? [...sessions.values()].find((candidate) => (
+        candidate.workspaceId === childAgent.workspaceId && isBackingAgent(candidate, parentId)
+      )) : undefined);
+    const currentBackingId = session?.state.activeBackingAgentId;
+    if (isBackingAgent(session, childId)) return;
+    // The daemon already notifies the original parent for its native agent tools.
+    if (!cliRole && (!tracked || !currentBackingId || currentBackingId === tracked.spawnedByBackingId)) return;
+    // Queue CLI notices through the router so the active backing receives them in turn order.
+    const recipientId = cliRole ? session?.frontAgentId ?? currentBackingId ?? parentId : currentBackingId;
+    if (!recipientId) return;
+
+    if (cliRole) finishingRoles.add(childId);
     try {
+      const operation = cliRole ? compactions.get(recipientId) : undefined;
+      if (operation) await operation.settled;
       const client = await getClient();
       const summary = [
-        `[Router child handoff] Child agent \`${childAgent.id}\` (${childAgent.title ?? 'specialist'}, ${childAgent.provider}) finished with outcome: ${outcome?.kind ?? 'unknown'}.`,
+        `[Router child handoff] Child agent ${childId} (${childAgent.title ?? 'specialist'}, ${childAgent.provider}) finished with outcome: ${outcome?.kind ?? 'unknown'}.`,
         outcome?.kind === 'failed' && outcome.error?.message ? `Error: ${outcome.error.message}` : '',
         'Inspect this child via Paseo if its output is needed for the current task.',
       ].filter(Boolean).join('\n');
-      await client.sendAgentMessage(currentBackingId, summary, {
-        sourceAgentId: session.frontAgentId ?? currentBackingId,
+      await client.sendAgentMessage(recipientId, summary, {
+        sourceAgentId: cliRole ? childId : session.frontAgentId ?? currentBackingId,
+        ...(cliRole ? { messageId: `router-role-finish:${childId}` } : {}),
       });
+      if (cliRole) await client.setAgentMetadata(childId, { [ROLE_FINISH_KEY]: false });
     } catch {
-      // Best-effort child completion forwarding.
+      // Do not resend a notification whose dispatch outcome may be unknown.
+      return;
+    }
+    finishingRoles.delete(childId);
+  }
+
+  async function archiveBackingSilently(client, agentId) {
+    if (!agentId) return;
+    if (typeof client.cancelAgent === 'function') await client.cancelAgent(agentId).catch(() => {});
+    if (typeof client.archiveAgent !== 'function') return;
+    try {
+      // The daemon cascades an archive to the backing agent's specialists.
+      if (typeof client.fetchAgents === 'function') {
+        const { entries } = await client.fetchAgents({
+          includeBackground: true,
+          filter: { labels: { [PARENT_LABEL]: agentId } },
+          page: { limit: 1 },
+          timeout: 5_000,
+        });
+        if (entries.length) return;
+      }
+      await client.archiveAgent(agentId);
+    } catch {
+      // Keep the hidden backing when its children could not be checked.
     }
   }
 
@@ -421,26 +525,25 @@ export function createRouterEngine({
     return undefined;
   }
 
-  async function compactAgent({
+  async function compactAgent(input) {
+    const session = findSessionByAgentId(input.agentId);
+    if (session?.pendingTurns) throw new Error('Wait for the current turn before compacting.');
+    return runCompaction(input.agentId, 'manual', (operation) => compactAgentImpl(input, operation));
+  }
+
+  async function compactAgentImpl({
     agentId,
     targetProvider,
     targetModel,
     targetModeId,
     thinkingOptionId,
     archiveOld = true,
-  }) {
+  }, { signal, onProgress, commit }) {
     const routes = await loadRoutes(routesPath).catch(() => ({}));
     const client = await getClient();
     const routerSession = findSessionByAgentId(agentId);
 
     if (routerSession) {
-      const compactItemId = `router-compact:${randomUUID()}`;
-      routerSession.emit?.({
-        type: 'timeline.item',
-        sessionId: routerSession.id,
-        item: { id: compactItemId, type: 'compaction', status: 'loading', trigger: 'manual' },
-      });
-
       const oldBackingId = routerSession.state.activeBackingAgentId;
       const [rawHistoryText, workspaceSummary] = await Promise.all([
         oldBackingId ? readForkHistoryText(client, oldBackingId) : Promise.resolve(undefined),
@@ -448,6 +551,7 @@ export function createRouterEngine({
       ]);
       const activeChildren = [];
       for (const childId of routerSession.state.childAgentIds.slice(-15)) {
+        signal.throwIfAborted();
         try {
           const snap = await bounded(() => client.fetchAgent(childId), 5_000);
           if (snap?.agent) {
@@ -478,11 +582,13 @@ export function createRouterEngine({
         activeChildren,
         pendingPrompt: '',
         env,
+        signal,
+        onProgress,
       });
 
+      commit();
       if (oldBackingId) {
-        if (typeof client.cancelAgent === 'function') await client.cancelAgent(oldBackingId).catch(() => {});
-        if (typeof client.archiveAgent === 'function') await client.archiveAgent(oldBackingId).catch(() => {});
+        await archiveBackingSilently(client, oldBackingId);
         backingToSession.delete(oldBackingId);
       }
 
@@ -512,11 +618,6 @@ export function createRouterEngine({
       routerSession.emitPersistence();
       await routerSession.publishMetrics?.(routes);
 
-      routerSession.emit?.({
-        type: 'timeline.item',
-        sessionId: routerSession.id,
-        item: { id: compactItemId, type: 'compaction', status: 'completed', trigger: 'manual' },
-      });
       const destLabel = routerSession.state.pinnedCandidate
         ? `${routerSession.state.pinnedCandidate.provider}/${routerSession.state.pinnedCandidate.model}`
         : 'router/orchestrator chain';
@@ -535,6 +636,7 @@ export function createRouterEngine({
         mode: 'in-place',
         agentId,
         compactedBy: compacted.compactedBy,
+        summary: compacted.text,
         provider: routerSession.state.pinnedCandidate?.provider ?? ROUTER_PROVIDER_ID,
         model: routerSession.state.pinnedCandidate?.model ?? 'orchestrator',
       };
@@ -567,6 +669,8 @@ export function createRouterEngine({
       workspaceSummary,
       pendingPrompt: '',
       env,
+      signal,
+      onProgress,
     });
 
     let resolvedMode = targetModeId;
@@ -595,6 +699,7 @@ export function createRouterEngine({
       text: compacted.text,
     };
 
+    commit();
     const created = await bounded(() => client.createAgent({
       workspaceId: agent.workspaceId,
       cwd: agent.cwd,
@@ -627,6 +732,7 @@ export function createRouterEngine({
       agentId: created.id,
       previousAgentId: agentId,
       compactedBy: compacted.compactedBy,
+      summary: compacted.text,
       provider: nextProvider,
       model: nextModel ?? null,
     };
@@ -748,16 +854,6 @@ export function createRouterEngine({
               ...(session.state.thinkingOptionId ? { thinkingOptionId: session.state.thinkingOptionId } : {}),
             },
           });
-        }
-
-        async function archiveBackingSilently(client, agentId) {
-          if (!agentId) return;
-          try {
-            if (typeof client.cancelAgent === 'function') await client.cancelAgent(agentId).catch(() => {});
-            if (typeof client.archiveAgent === 'function') await client.archiveAgent(agentId).catch(() => {});
-          } catch {
-            // Ignore cleanup errors.
-          }
         }
 
         async function resolveBackingAccess(session) {
@@ -908,25 +1004,34 @@ export function createRouterEngine({
 
         async function runBackingTurn({ client, session, backingAgentId, promptText, stallTimeoutMs }) {
           const toolCalls = new Map();
+          if (session.canceledByUser) return { status: 'canceled' };
           let lastAssistantText = '';
           let done = false;
           let stallTimer = null;
           let unsubEvents = () => {};
           let unsubTimeline = null;
-            let usageSubscription;
+          let usageSubscription;
+          let requestedPermission = false;
+          const hasPendingPermission = () => [...session.pendingPermissions.values()].some(({ agentId }) => agentId === backingAgentId);
+          const releasePermissions = () => {
+            unsubEvents();
+            if (typeof unsubTimeline === 'function') unsubTimeline();
+            else unsubTimeline?.unsubscribe?.();
+            session.permissionSubscriptions.delete(releasePermissions);
+          };
+          session.permissionSubscriptions.add(releasePermissions);
 
           return await new Promise((resolve) => {
             const finish = (outcome) => {
               if (done) return;
               done = true;
               if (stallTimer) clearTimeout(stallTimer);
-              unsubEvents();
-              if (typeof unsubTimeline === 'function') unsubTimeline();
-              else if (typeof unsubTimeline?.unsubscribe === 'function') unsubTimeline.unsubscribe();
+              if (!hasPendingPermission()) releasePermissions();
               if (usageSubscription) void usageSubscription.release().catch(() => {});
               session.activeBackingInterrupt = null;
               resolve({
                 ...outcome,
+                requestedPermission,
                 assistantReply: lastAssistantText,
                 toolCalls: [...toolCalls.values()],
               });
@@ -934,16 +1039,49 @@ export function createRouterEngine({
 
             const bumpStall = () => {
               if (stallTimer) clearTimeout(stallTimer);
+              if (done || hasPendingPermission()) return;
               stallTimer = setTimeout(() => {
                 finish({
                   status: 'failed',
+                  uncertain: true,
                   error: { message: `Backing orchestrator stalled with no activity for ${Math.round(stallTimeoutMs / 1000)}s`, code: 'STALL_TIMEOUT' },
                 });
               }, stallTimeoutMs);
             };
 
+            const resolvePermission = (requestId) => {
+              if (session.pendingPermissions.get(requestId)?.agentId !== backingAgentId) return;
+              session.pendingPermissions.get(requestId).acknowledge();
+              session.pendingPermissions.delete(requestId);
+              emit({ type: 'session.permission_resolved', sessionId: session.id, permissionId: requestId });
+              if (done && !hasPendingPermission()) releasePermissions();
+              else bumpStall();
+            };
+
+            const requestPermission = (request) => {
+              if (done || !request?.id || session.pendingPermissions.has(request.id)) return;
+              requestedPermission = true;
+              const { promise: acknowledged, resolve: acknowledge } = Promise.withResolvers();
+              session.pendingPermissions.set(request.id, {
+                agentId: backingAgentId, resolve: resolvePermission, acknowledged, acknowledge,
+              });
+              bumpStall();
+              emit({
+                type: 'session.permission',
+                sessionId: session.id,
+                request: {
+                  ...request,
+                  name: request.name ?? 'permission',
+                  kind: ['tool', 'plan', 'question', 'mode', 'other'].includes(request.kind) ? request.kind : 'other',
+                },
+              });
+            };
+
             const handleStreamEvent = (ev) => {
               if (!ev || typeof ev !== 'object') return;
+              if (ev.type === 'permission_requested') return requestPermission(ev.request);
+              if (ev.type === 'permission_resolved') return resolvePermission(ev.requestId);
+              if (done) return;
               bumpStall();
               if (ev.type === 'timeline' && ev.item) {
                 const raw = ev.item;
@@ -976,6 +1114,7 @@ export function createRouterEngine({
               if (ev.type === 'turn_failed') {
                 finish({
                   status: 'failed',
+                  terminalFailure: true,
                   error: {
                     message: ev.error ?? 'Backing turn failed',
                     code: ev.code,
@@ -992,27 +1131,9 @@ export function createRouterEngine({
                 if (!hasTimelineSub && event.type === 'agent_stream' && event.agentId === backingAgentId) {
                   handleStreamEvent(event.event ?? event.payload?.event);
                 } else if (event.type === 'agent_permission_request' && event.agentId === backingAgentId) {
-                  bumpStall();
-                  const req = event.request;
-                  if (req?.id) {
-                    session.pendingPermissions.set(req.id, backingAgentId);
-                    emit({
-                      type: 'session.permission',
-                      sessionId: session.id,
-                      request: {
-                        id: req.id,
-                        name: req.name ?? 'permission',
-                        kind: ['tool', 'plan', 'question', 'mode', 'other'].includes(req.kind) ? req.kind : 'other',
-                        ...(req.title ? { title: req.title } : {}),
-                        ...(req.description ? { description: req.description } : {}),
-                        ...(req.input ? { input: req.input } : {}),
-                        ...(req.actions ? { actions: req.actions } : {}),
-                      },
-                    });
-                  }
+                  requestPermission(event.request);
                 } else if (event.type === 'agent_permission_resolved' && event.agentId === backingAgentId) {
-                  session.pendingPermissions.delete(event.requestId);
-                  emit({ type: 'session.permission_resolved', sessionId: session.id, permissionId: event.requestId });
+                  resolvePermission(event.requestId);
                 } else if (event.type === 'agent_deleted' && event.agentId === backingAgentId) {
                   finish({ status: 'failed', error: { message: 'Backing agent was deleted unexpectedly' } });
                 }
@@ -1061,6 +1182,7 @@ export function createRouterEngine({
                   });
                   if (unsubTimeline?.ready) await bounded(() => unsubTimeline.ready, 5_000).catch(() => {});
                 }
+                if (done || session.canceledByUser) return;
                 await bounded(
                   () => client.sendAgentMessage(backingAgentId, promptText, {
                     sourceAgentId: session.frontAgentId ?? backingAgentId,
@@ -1081,14 +1203,16 @@ export function createRouterEngine({
                 }
                 finish({
                   status: 'failed',
+                  uncertain: true,
                   error: { message: err?.message || 'Failed to deliver prompt to backing orchestrator' },
                 });
               });
           });
         }
 
-        async function executePromptTurn(session, turnId, userText) {
+        async function executePromptTurn(session, turnId, userText, emit) {
           session.canceledByUser = false;
+          session.turnAbort = new AbortController();
           session.exhausted = false;
           // A cold turn spawns a harness before anything streams; say so, or the
           // pane sits empty from Enter until the first child event.
@@ -1146,6 +1270,50 @@ export function createRouterEngine({
           let interruptedTurn = null;
           let forceRecoveryHandover = false;
 
+          const classifyBackingFailure = (error) => {
+            const failure = classifyFailure(error);
+            if (!['transient', 'rate_limit'].includes(failure.kind)) return failure;
+            const reason = summarizeRetryError(error);
+            return {
+              ...failure,
+              reason: failure.retryAfterMs ? `${reason}; retry after ${failure.retryAfterMs}ms` : reason,
+            };
+          };
+          const maxRetries = transientRetryCount(routes);
+          const runCandidate = async (candidate, backingAgentId, promptText) => {
+            for (let attempt = 0; ; attempt += 1) {
+              const result = await runBackingTurn({ client, session, backingAgentId, promptText, stallTimeoutMs });
+              if (session.canceledByUser) return { status: 'canceled' };
+              if (result.uncertain) {
+                throw new Error('The backing turn may still have run. Inspect its activity before retrying the request.');
+              }
+              if (!result.terminalFailure || result.requestedPermission || result.toolCalls.length
+                || result.assistantReply || attempt >= maxRetries) return result;
+              const failure = classifyFailure(result.error);
+              if (!['transient', 'rate_limit'].includes(failure.kind)) return result;
+
+              const retry = attempt + 1;
+              emit({
+                type: 'timeline.item',
+                sessionId: session.id,
+                item: {
+                  id: `router-retry:${turnId}:${candidate.provider}/${candidate.model}:${retry}`,
+                  type: 'notification',
+                  level: 'warning',
+                  message: `Retrying ${candidate.model} ${retry}/${maxRetries} (${summarizeRetryError(result.error)})`,
+                },
+              });
+              try {
+                await delay(failure.retryAfterMs ?? Math.min(250 * 2 ** attempt, 4_000), undefined, {
+                  signal: session.turnAbort.signal,
+                });
+              } catch (error) {
+                if (session.turnAbort.signal.aborted) return { status: 'canceled' };
+                throw error;
+              }
+            }
+          };
+
           // 1. Try reusing the existing active backing orchestrator first if healthy.
           if (session.state.activeBackingAgentId && session.state.activeCandidate) {
             const activeCand = session.state.activeCandidate;
@@ -1164,13 +1332,7 @@ export function createRouterEngine({
                 triedKeys.add(`${activeCand.provider}/${activeCand.model}`);
                 publishUsage(session, backing.lastUsage);
                 await publishMetrics(session, routes);
-                const result = await runBackingTurn({
-                  client,
-                  session,
-                  backingAgentId: session.state.activeBackingAgentId,
-                  promptText: userText,
-                  stallTimeoutMs,
-                });
+                const result = await runCandidate(activeCand, session.state.activeBackingAgentId, userText);
                 if (result.status === 'completed') {
                   if (healthStore) await healthStore.recordSuccess(routes, activeCand);
                   session.state.turnLedger.push({ userPrompt: userText, assistantReply: result.assistantReply });
@@ -1184,7 +1346,7 @@ export function createRouterEngine({
                   return;
                 }
                 // Runtime failure on active backing orchestrator -> classify, cool down, and immediately recover!
-                const classified = classifyFailure(result.error);
+                const classified = classifyBackingFailure(result.error);
                 lastFailure = { candidate: activeCand, classified };
                 interruptedTurn = { toolCalls: result.toolCalls, partialReply: result.assistantReply };
                 forceRecoveryHandover = true;
@@ -1249,9 +1411,10 @@ export function createRouterEngine({
               }
               return healthy;
             }
-            // All remaining candidates are in cooldown: probe the earliest-expiring transient/rate_limit candidate once.
+            // Probe the earliest transient cooldown only when the provider gave no retry delay.
             const recoverable = cooled
-              .filter(({ check }) => ['transient', 'rate_limit'].includes(check.kind))
+              .filter(({ check }) => ['transient', 'rate_limit'].includes(check.kind)
+                && !parseRetryAfterMs(check.reason, Date.now()))
               .sort((a, b) => a.check.until - b.check.until);
             for (const { cand, check } of cooled) {
               skipNotes.push(`cooldown ${cand.provider}/${cand.model} (${check.scopeKey}: ${check.kind})`);
@@ -1302,21 +1465,32 @@ export function createRouterEngine({
                   message: `Orchestrator ${lastFailure.candidate.provider}/${lastFailure.candidate.model} failed (${lastFailure.classified.kind}). Compacting session via free Alan model and failing over immediately to ${created.candidate.provider}/${created.candidate.model}...`,
                 },
               });
-              const [workspaceSummary, activeChildren] = await Promise.all([
-                gitStatusFn(session.cwd),
-                collectActiveChildren(client, session),
-              ]);
-              const compacted = await compactFn({
-                routes,
-                failedCandidate: lastFailure.candidate,
-                failureReason: lastFailure.classified.reason,
-                turnLedger: session.state.turnLedger,
-                interruptedTurn,
-                workspaceSummary,
-                activeChildren,
-                pendingPrompt: userText,
-                env,
-              });
+              let compacted;
+              try {
+                compacted = await runCompaction(session.frontAgentId ?? session.id, 'auto', async ({ signal, onProgress }) => {
+                  const [workspaceSummary, activeChildren] = await Promise.all([
+                    gitStatusFn(session.cwd),
+                    collectActiveChildren(client, session),
+                  ]);
+                  signal.throwIfAborted();
+                  return compactFn({
+                    routes,
+                    failedCandidate: lastFailure.candidate,
+                    failureReason: lastFailure.classified.reason,
+                    turnLedger: session.state.turnLedger,
+                    interruptedTurn,
+                    workspaceSummary,
+                    activeChildren,
+                    pendingPrompt: userText,
+                    env,
+                    signal,
+                    onProgress,
+                  });
+                });
+              } catch (error) {
+                await archiveBackingSilently(client, created.agentId);
+                throw error;
+              }
               effectiveUserPrompt = compacted.text;
               emit({
                 type: 'timeline.item',
@@ -1371,13 +1545,7 @@ export function createRouterEngine({
               });
             }
 
-            const result = await runBackingTurn({
-              client,
-              session,
-              backingAgentId: created.agentId,
-              promptText: dispatchPrompt,
-              stallTimeoutMs,
-            });
+            const result = await runCandidate(created.candidate, created.agentId, dispatchPrompt);
 
             if (result.status === 'completed') {
               if (healthStore) await healthStore.recordSuccess(routes, created.candidate);
@@ -1392,7 +1560,7 @@ export function createRouterEngine({
               return;
             }
 
-            const classified = classifyFailure(result.error);
+            const classified = classifyBackingFailure(result.error);
             lastFailure = { candidate: created.candidate, classified };
             interruptedTurn = { toolCalls: result.toolCalls, partialReply: result.assistantReply };
             forceRecoveryHandover = session.state.turnLedger.length > 0
@@ -1476,6 +1644,8 @@ export function createRouterEngine({
                 state,
                 exhausted: false,
                 pendingPermissions: new Map(),
+                permissionSubscriptions: new Set(),
+                pendingTurns: 0,
                 activeBackingInterrupt: null,
                 canceledByUser: false,
                 turnQueue: Promise.resolve(),
@@ -1533,6 +1703,16 @@ export function createRouterEngine({
                 });
                 return;
               }
+              if (compactions.has(session.frontAgentId ?? session.id)) {
+                emit({
+                  type: 'session.prompt_result',
+                  sessionId: input.sessionId,
+                  clientMessageId: input.prompt.clientMessageId,
+                  result: { type: 'failed', error: { message: 'Wait for session compaction to finish.' } },
+                });
+                return;
+              }
+              session.pendingTurns += 1;
               const userText = extractPromptText(input.prompt);
               const turnId = randomUUID();
               emit({
@@ -1552,15 +1732,25 @@ export function createRouterEngine({
                 },
               });
               emit({ type: 'session.turn', sessionId: input.sessionId, turnId, state: 'started' });
+              let finished = false;
+              const emitTurnEvent = (event) => {
+                if (event.type === 'session.turn' && !finished) {
+                  finished = true;
+                  session.pendingTurns -= 1;
+                  session.turnAbort = null;
+                }
+                emit(event);
+              };
               session.turnQueue = session.turnQueue
-                .then(() => executePromptTurn(session, turnId, userText))
+                .then(() => executePromptTurn(session, turnId, userText, emitTurnEvent))
                 .catch((err) => {
-                  emit({
+                  emitTurnEvent({
                     type: 'session.turn',
                     sessionId: input.sessionId,
                     turnId,
-                    state: 'failed',
-                    error: { message: err?.message || 'Unexpected router failure' },
+                    ...(session.canceledByUser || err?.name === 'AbortError'
+                      ? { state: 'canceled' }
+                      : { state: 'failed', error: { message: err?.message || 'Unexpected router failure' } }),
                   });
                 });
               return;
@@ -1615,23 +1805,34 @@ export function createRouterEngine({
 
             if (input.type === 'session.permission') {
               const session = sessions.get(input.sessionId);
-              const backingId = session?.pendingPermissions.get(input.permissionId);
-              if (backingId) {
-                session.pendingPermissions.delete(input.permissionId);
-                try {
-                  const client = await getClient();
-                  await client.respondToPermission(backingId, input.permissionId, input.response);
-                } catch {
-                  // Ignore if backing already resolved/closed.
+              const pending = session?.pendingPermissions.get(input.permissionId);
+              if (!pending) throw new Error('This backing permission request is no longer pending.');
+              if (pending.responding) throw new Error('An answer is already being sent for this permission request.');
+              pending.responding = true;
+              try {
+                const client = await getClient();
+                if (typeof client.respondToPermissionAndWait === 'function') {
+                  await client.respondToPermissionAndWait(pending.agentId, input.permissionId, input.response);
+                  pending.resolve(input.permissionId);
+                } else {
+                  await client.respondToPermission(pending.agentId, input.permissionId, input.response);
+                  await bounded(() => pending.acknowledged, DEFAULT_TIMEOUT_MS);
                 }
+              } catch {
+                throw new Error('The backing agent did not confirm the permission response.');
+              } finally {
+                pending.responding = false;
               }
               return;
             }
 
             if (input.type === 'session.interrupt') {
               const session = sessions.get(input.sessionId);
-              if (session?.activeBackingInterrupt) {
-                await session.activeBackingInterrupt();
+              if (session) {
+                session.canceledByUser = true;
+                session.turnAbort?.abort();
+                cancelCompaction(session.frontAgentId ?? session.id);
+                await session.activeBackingInterrupt?.();
               }
               emit({ type: 'request.completed', requestId: input.requestId });
               return;
@@ -1640,6 +1841,7 @@ export function createRouterEngine({
             if (input.type === 'session.close') {
               const session = sessions.get(input.sessionId);
               if (session) {
+                for (const release of session.permissionSubscriptions) release();
                 sessions.delete(input.sessionId);
                 if (session.state.activeBackingAgentId) {
                   backingToSession.delete(session.state.activeBackingAgentId);
@@ -1718,8 +1920,7 @@ export function createRouterEngine({
       }
       try {
         const client = await getClient();
-        if (typeof client.cancelAgent === 'function') await client.cancelAgent(prevBacking).catch(() => {});
-        if (typeof client.archiveAgent === 'function') await client.archiveAgent(prevBacking).catch(() => {});
+        await archiveBackingSilently(client, prevBacking);
       } catch {
         // Ignore cleanup errors.
       }
@@ -1739,6 +1940,8 @@ export function createRouterEngine({
     trackChildForBacking,
     handleChildTurnFinished,
     compactAgent,
+    subscribeCompaction,
+    cancelCompaction,
     configureAgent,
     getActiveSessionCount: () => sessions.size,
     close: closeDaemonClient,

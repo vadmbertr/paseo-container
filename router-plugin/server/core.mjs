@@ -6,6 +6,7 @@ export const DEFAULT_CONFIG_DIR = '/opt/paseo-box-config/paseo';
 export const PARENT_LABEL = 'paseo.parent-agent-id';
 export const ROUTER_FRONT_LABEL = 'paseo.router-front-agent-id';
 export const ROUTER_ROLE_LABEL = 'paseo.router-role';
+export const ROLE_FINISH_KEY = 'paseo.router-initial-finish';
 export const DEFAULT_TIMEOUT_MS = 120_000;
 export const DEFAULT_CATALOG_TIMEOUT_MS = 15_000;
 
@@ -195,6 +196,12 @@ export function composeTaskPrompt({
       parts.push(`<session-policy>\n${policyText}\n</session-policy>`);
     }
   }
+  if (selector === 'orchestrator' && access !== 'full-access') {
+    parts.push('Keep the permission settings selected by the parent for this session.');
+  }
+  if (access === 'unattended-plan') {
+    parts.push('This is a read-only planning task. Do not edit files or delegate implementation.');
+  }
   parts.push(prompt);
   return parts.join('\n\n');
 }
@@ -211,14 +218,21 @@ export async function bounded(operation, ms) {
   }
 }
 
-export function isFullAccess({ provider, currentModeId: mode, options }) {
+export function isFullAccess({ provider, currentModeId: mode, options, availableModes }) {
   return FULL_ACCESS_MODES[provider] === mode
     && (provider !== 'opencode' || options?.auto_accept === true)
-    && (provider !== 'vibe' || options?.auto_accept !== false);
+    && (provider !== 'vibe' || options?.auto_accept !== false)
+    && (provider !== 'codex' || (
+      (options?.sandbox_mode == null || options.sandbox_mode === 'danger-full-access')
+      && (options?.approval_policy == null || options.approval_policy === 'never')
+    ))
+    && (provider !== 'antigravity' || availableModes?.some((entry) => entry.id === mode && entry.isUnattended));
 }
 
 export function isUnattended({ provider, currentModeId: mode, options, availableModes }) {
-  return mode === 'auto'
+  return mode === 'full-access'
+    || (mode === 'auto' && provider !== 'codex')
+    || (provider === 'codex' && (mode === 'auto-review' || options?.approval_policy === 'never'))
     || (provider === 'vibe' && mode === 'auto-approve')
     || (provider === 'router' && ['router', 'orchestrator', 'build'].includes(mode))
     || options?.auto_accept === true
@@ -226,17 +240,20 @@ export function isUnattended({ provider, currentModeId: mode, options, available
 }
 
 export function delegationMode(parent, requested) {
-  const { provider, currentModeId: mode } = parent;
-  if (isUnattended(parent) && !isFullAccess(parent)) {
-    throw new RouteError('Refusing to delegate using an automatic approval mode.');
-  }
-  // Vibe's ask mode is also the router's only marker for a Vibe plan child.
-  if (mode === 'plan' || (provider === 'vibe' && mode === 'ask')) {
+  const { provider, currentModeId: mode, options } = parent;
+  // Vibe's ask mode is also the router's marker for a Vibe plan child.
+  if (mode === 'plan' || (provider === 'vibe' && mode === 'ask')
+    || (provider === 'codex' && (options?.plan_mode === true || options?.sandbox_mode === 'read-only'))) {
     if (requested === 'build') throw new RouteError('A Plan parent cannot delegate implementation.');
     return 'plan';
   }
+  if (isUnattended(parent) && !isFullAccess(parent)) {
+    throw new RouteError('Refusing to delegate using an automatic approval mode.');
+  }
   if (isFullAccess(parent)
     || (provider === 'opencode' && ['build', 'orchestrator'].includes(mode))
+    || (provider === 'antigravity' && mode === 'default')
+    || (provider === 'codex' && mode === 'auto')
     || (provider === 'vibe' && mode === 'accept-edits')) {
     return requested ?? 'build';
   }
@@ -246,8 +263,16 @@ export function delegationMode(parent, requested) {
 
 export function childMode(parent, provider, access) {
   if (access === 'full-access') return FULL_ACCESS_MODES[provider];
-  if (access !== undefined && provider === 'vibe') {
-    return access === 'plan' ? 'ask' : 'accept-edits';
+  if (access === 'unattended-plan') {
+    // Vibe and Antigravity do not expose an unattended read-only mode.
+    if (provider === 'codex') return 'full-access';
+    if (provider === 'opencode') return 'plan';
+    return undefined;
+  }
+  if (access !== undefined) {
+    if (provider === 'codex') return 'auto';
+    if (provider === 'antigravity') return access === 'plan' ? 'plan' : 'default';
+    if (provider === 'vibe') return access === 'plan' ? 'ask' : 'accept-edits';
   }
   if (access === 'plan') return 'plan';
   if (access === 'build') return 'build';
@@ -255,22 +280,56 @@ export function childMode(parent, provider, access) {
   throw new RouteError('No verified cross-provider mapping for the parent permission mode.');
 }
 
+const openCodeReadOnlyPermissions = { edit: 'deny', bash: 'deny', task: 'deny', repo_clone: 'deny' };
+const codexPlanOptions = { plan_mode: true, sandbox_mode: 'read-only' };
+
 export function childOptions(provider, access) {
+  if (provider === 'opencode' && access === 'unattended-plan') {
+    return { auto_accept: true, permission: openCodeReadOnlyPermissions };
+  }
   if (provider === 'opencode' || provider === 'vibe') return { auto_accept: access === 'full-access' };
+  if (provider === 'codex') {
+    if (access === 'full-access') return { sandbox_mode: 'danger-full-access' };
+    if (access === 'unattended-plan') return { ...codexPlanOptions, approval_policy: 'never' };
+    return access === 'plan' ? codexPlanOptions : { sandbox_mode: 'workspace-write' };
+  }
+}
+
+export function matchesChildPermissions(child, access) {
+  if (!child) return false;
+  const { provider, options } = child;
+  if (access === 'unattended-plan') {
+    if (provider === 'codex') {
+      return options?.plan_mode === true && options.sandbox_mode === 'read-only' && options.approval_policy === 'never';
+    }
+    return provider === 'opencode' && options?.auto_accept === true
+      && Object.entries(openCodeReadOnlyPermissions).every(([key, action]) => options.permission?.[key] === action);
+  }
+  const accessMatches = access === 'full-access'
+    ? isFullAccess(child) && (provider !== 'vibe' || options?.auto_accept === true)
+    : !isUnattended(child);
+  if (!accessMatches || provider !== 'codex') return accessMatches;
+  const expected = childOptions(provider, access);
+  return options?.sandbox_mode === expected.sandbox_mode
+    && (options?.plan_mode === true) === (expected.plan_mode === true);
 }
 
 export async function unavailableMode(client, provider, cwd, mode, access, ms = DEFAULT_CATALOG_TIMEOUT_MS) {
+  if (access === 'unattended-plan' && !mode) return `${provider} does not offer unattended read-only planning.`;
   try {
     const catalog = await bounded(() => client.listProviderModes(provider, { cwd }), ms);
     if (catalog?.provider === provider && catalog.error == null && Array.isArray(catalog.modes)) {
       const entry = catalog.modes.find((item) => item.id === mode);
       if (entry) {
         const unattended = isUnattended({ provider, currentModeId: mode, availableModes: catalog.modes });
-        if (access === 'full-access' ? unattended : !unattended) return;
+        if (access === 'full-access') {
+          if (provider === 'opencode' || (unattended && (provider !== 'antigravity' || entry.isUnattended === true))) return;
+        } else if (access === 'unattended-plan' || !unattended) {
+          return;
+        }
       }
-      return access === 'full-access'
-        ? `${provider} does not offer a verified full-access \`${mode}\` mode.`
-        : `${provider} does not offer a verified attended \`${mode}\` mode.`;
+      const policy = access === 'full-access' ? 'full-access' : access === 'unattended-plan' ? 'unattended planning' : 'attended';
+      return `${provider} does not offer a verified ${policy} \`${mode}\` mode.`;
     }
   } catch {
     // A missing method, failed request or timeout does not verify the mode.

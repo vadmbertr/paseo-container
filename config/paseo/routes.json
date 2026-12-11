@@ -17,7 +17,8 @@
       "immediate": true,
       "compactWithAlan": true,
       "catalogTimeoutMs": 15000,
-      "stallTimeoutMs": 300000
+      "stallTimeoutMs": 300000,
+      "transientRetries": 5
     }
   },
   "quotaPools": {

@@ -56,6 +56,7 @@ export async function discoverAlanModelIds({
   timeoutMs = DEFAULT_DISCOVERY_TIMEOUT_MS,
   now = () => Date.now(),
   bypassCache = false,
+  signal,
 } = {}) {
   const apiKey = env.ALAN_API_KEY?.trim();
   const baseURL = (env.ALAN_BASE_URL?.trim() || DEFAULT_ALAN_BASE_URL).replace(/\/+$/, '');
@@ -66,7 +67,7 @@ export async function discoverAlanModelIds({
     try {
       const res = await fetchImpl(`${baseURL}/models`, {
         headers: { Authorization: `Bearer ${apiKey}` },
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs),
       });
       if (res.ok) {
         const body = await res.json();
@@ -226,7 +227,10 @@ export async function compactSessionForHandover({
   env = process.env,
   fetchImpl = fetch,
   timeoutMs = DEFAULT_COMPACT_TIMEOUT_MS,
+  signal,
+  onProgress,
 }) {
+  signal?.throwIfAborted();
   const deterministic = buildDeterministicHandover({
     failedCandidate,
     failureReason,
@@ -238,17 +242,23 @@ export async function compactSessionForHandover({
     pendingPrompt,
   });
 
+  const fallback = () => {
+    signal?.throwIfAborted();
+    onProgress?.(deterministic);
+    return { text: deterministic, compactedBy: 'deterministic-fallback', model: null };
+  };
   const apiKey = env.ALAN_API_KEY?.trim();
   if (!apiKey || routes?.router?.recovery?.compactWithAlan === false) {
-    return { text: deterministic, compactedBy: 'deterministic-fallback', model: null };
+    return fallback();
   }
 
   const baseURL = (env.ALAN_BASE_URL?.trim() || DEFAULT_ALAN_BASE_URL).replace(/\/+$/, '');
   const preferences = routes?.router?.compactorCandidates ?? DEFAULT_COMPACTOR_CANDIDATES;
-  const liveIds = await discoverAlanModelIds({ env, fetchImpl });
+  const liveIds = await discoverAlanModelIds({ env, fetchImpl, signal });
+  signal?.throwIfAborted();
   const ranked = rankAlanCompactorModels(liveIds, preferences);
   if (!ranked.length) {
-    return { text: deterministic, compactedBy: 'deterministic-fallback', model: null };
+    return fallback();
   }
 
   const systemPrompt = [
@@ -286,6 +296,7 @@ export async function compactSessionForHandover({
         },
         body: JSON.stringify({
           model: modelId,
+          stream: true,
           temperature: 0.1,
           max_tokens: 1800,
           messages: [
@@ -293,24 +304,53 @@ export async function compactSessionForHandover({
             { role: 'user', content: `Compact this session into a handover brief:\n\n${rawTranscript}` },
           ],
         }),
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs),
       });
       if (!res.ok) continue;
-      const body = await res.json();
-      const content = body?.choices?.[0]?.message?.content?.trim();
+      const content = res.headers?.get('content-type')?.includes('text/event-stream')
+        ? (await readAlanStream(res.body, onProgress)).trim()
+        : (await res.json())?.choices?.[0]?.message?.content?.trim();
+      signal?.throwIfAborted();
       if (content && content.length > 40) {
+        const text = pendingPrompt ? `${content}\n\n### Pending User Request\n${pendingPrompt}` : content;
+        onProgress?.(text);
         return {
-          text: pendingPrompt ? `${content}\n\n### Pending User Request\n${pendingPrompt}` : content,
+          text,
           compactedBy: `alan/${modelId}`,
           model: modelId,
         };
       }
     } catch {
+      signal?.throwIfAborted();
       // Try next Alan model.
     }
   }
 
-  return { text: deterministic, compactedBy: 'deterministic-fallback', model: null };
+  return fallback();
+}
+
+async function readAlanStream(body, onProgress) {
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let content = '';
+  for await (const chunk of body) {
+    buffer += decoder.decode(chunk, { stream: true });
+    const lines = buffer.split('\n');
+    buffer = lines.pop();
+    for (const line of lines) {
+      if (!line.startsWith('data:')) continue;
+      const data = line.slice(5).trim();
+      if (data === '[DONE]') return content;
+      const event = JSON.parse(data);
+      if (event.error) throw new Error('Alan compaction stream failed');
+      const delta = event.choices?.[0]?.delta?.content;
+      if (typeof delta === 'string' && delta) {
+        content += delta;
+        onProgress?.(content);
+      }
+    }
+  }
+  throw new Error('Alan compaction stream ended before completion');
 }
 
 export function resetAlanCacheForTest() {

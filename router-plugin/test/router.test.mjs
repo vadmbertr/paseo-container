@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
@@ -42,6 +42,8 @@ test('error classifier categorizes quota, rate-limit, auth, overflow, model-inva
   assert.equal(invalid.scope, 'model');
 
   assert.equal(parseRetryAfterMs('retry after 90 seconds', now), 90_000);
+  assert.equal(parseRetryAfterMs('HTTP 503; Retry-After: 12', now), 12_000);
+  assert.equal(parseRetryAfterMs('Retry-After: ' + new Date(now + 12_000).toUTCString(), now), 12_000);
 });
 
 test('health store isolates OpenCode Mistral quota pool from OpenCode Alan and Vibe quota pools', async () => {
@@ -290,6 +292,7 @@ test('router provider exposes only orchestrator model with special router mode a
       gitStatusFn: async () => '## main\n M src/app.ts',
       compactFn: async (input) => {
         compactedCalls.push(input);
+        input.onProgress('Automatic handover…');
         return {
           text: `## Session Handover (Compacted)\nPrior edit: src/app.ts\n\n### Pending User Request\n${input.pendingPrompt}`,
           compactedBy: 'alan/gpt-oss-120b',
@@ -374,6 +377,8 @@ test('router provider exposes only orchestrator model with special router mode a
     assert.equal(engine.trackChildForBacking('backing-1', 'child-explorer-1', 'front-agent'), true);
 
     // 4. Turn 2 fails mid-turn on Vibe -> compacts via Alan -> immediately recovers on OpenCode Mistral!
+    const autoProgress = [];
+    const releaseAuto = engine.subscribeCompaction('front-agent', (event) => autoProgress.push(event));
     const t2Done = waitTurnDone();
     await conn.send({
       type: 'session.prompt',
@@ -381,6 +386,13 @@ test('router provider exposes only orchestrator model with special router mode a
       prompt: { clientMessageId: 'msg-2', delivery: 'auto', input: { type: 'message', content: [{ type: 'text', text: 'Finish refactoring src/app.ts' }] } },
     });
     assert.equal((await t2Done).state, 'completed');
+
+    releaseAuto();
+    assert.deepEqual(autoProgress.map(({ trigger, status }) => [trigger, status]), [
+      ['auto', 'loading'], ['auto', 'loading'], ['auto', 'completed'],
+    ]);
+    assert.equal(autoProgress[1].text, 'Automatic handover…');
+    assert.match(autoProgress[2].text, /Prior edit/);
 
     assert.equal(compactedCalls.length, 1);
     assert.equal(compactedCalls[0].interruptedTurn.toolCalls[0].name, 'edit_file');
@@ -472,6 +484,9 @@ test('paseo-role loads per-role prompt, skips cooled-down pools, survives catalo
           return { provider, error: null, models: [{ id: 'mistral/zai-glm-5-3-flash' }] };
         }
         return { provider, error: null, models: [] };
+      },
+      async listProviderModes(provider) {
+        return { provider, modes: [{ id: 'orchestrator', isUnattended: true }] };
       },
       async createAgent(cfg) {
         calls.push(['create', cfg.provider, cfg.model, cfg.background]);
@@ -623,11 +638,14 @@ test('compactAgent compacts router sessions in-place and switches backing provid
       connectClient: async () => ({ client: fakeClient }),
       discoverAlanFn: async () => ['gpt-oss-120b'],
       gitStatusFn: async () => '## main',
-      compactFn: async () => ({
-        text: '## Session Handover (Compacted)\nCompacted context ready.',
-        compactedBy: 'alan/gpt-oss-120b',
-        model: 'gpt-oss-120b',
-      }),
+      compactFn: async ({ onProgress }) => {
+        onProgress('## Session Handover');
+        return {
+          text: '## Session Handover (Compacted)\nCompacted context ready.',
+          compactedBy: 'alan/gpt-oss-120b',
+          model: 'gpt-oss-120b',
+        };
+      },
     });
 
     const conn = await engine.createRegistration().connect({ versions: [1], capabilities: [] });
@@ -683,6 +701,7 @@ test('compactAgent compacts router sessions in-place and switches backing provid
       mode: 'in-place',
       agentId: 'front-c',
       compactedBy: 'alan/gpt-oss-120b',
+      summary: '## Session Handover (Compacted)\nCompacted context ready.',
       provider: 'vibe',
       model: 'mistral-large-4-0',
     });
@@ -715,11 +734,19 @@ test('compactAgent compacts router sessions in-place and switches backing provid
       status: 'idle',
       labels: {},
     });
+    const progress = [];
+    const release = engine.subscribeCompaction('direct-opencode', (event) => progress.push(event));
     const directRes = await engine.compactAgent({
       agentId: 'direct-opencode',
       targetProvider: 'vibe',
       targetModel: 'mistral-large-4-0',
     });
+    release();
+    assert.deepEqual(progress.map(({ trigger, status, text }) => [trigger, status, text]), [
+      ['manual', 'loading', ''],
+      ['manual', 'loading', '## Session Handover'],
+      ['manual', 'completed', directRes.summary],
+    ]);
     assert.equal(directRes.mode, 'replaced');
     assert.equal(directRes.previousAgentId, 'direct-opencode');
     assert.equal(directRes.compactedBy, 'alan/gpt-oss-120b');
@@ -749,5 +776,236 @@ test('compactAgent compacts router sessions in-place and switches backing provid
     assert.deepEqual(attendedBacking.options, { auto_accept: false });
   } finally {
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('router retries clean terminal failures, honors the retry limit, and stops on interrupt or uncertain sends', async () => {
+  for (const [retryLimit, failureMode, expectedSends, expectedState] of [
+    [undefined, 'recover', 2, 'completed'],
+    [0, 'transient', 1, 'failed'],
+    [1, 'transient', 2, 'failed'],
+    [1, 'interrupt', 1, 'canceled'],
+    [1, 'uncertain', 1, 'failed'],
+    [1, 'tool', 1, 'failed'],
+  ]) {
+    const dir = await mkdtemp(join(tmpdir(), 'paseo-retry-'));
+    const routesPath = join(dir, 'routes.json');
+    await writeFile(routesPath, JSON.stringify({
+      router: { recovery: { transientRetries: retryLimit } },
+      roles: { orchestrator: { candidates: [{ provider: 'opencode', model: 'mistral/glm' }] } },
+    }));
+    const events = [];
+    let sends = 0;
+    let timeline;
+    const client = {
+      async fetchAgent() { return { agent: { id: 'backing', status: 'idle' } }; },
+      subscribeAgentTimeline(id, listener) {
+        assert.equal(id, 'backing');
+        timeline = (event) => listener({ type: 'agent_stream', payload: { agentId: id, event } });
+        return Object.assign(() => {}, { ready: Promise.resolve() });
+      },
+      async sendAgentMessage() {
+        sends += 1;
+        if (failureMode === 'uncertain') throw new Error('lost send acknowledgment');
+        if (failureMode === 'tool') {
+          timeline({ type: 'timeline', item: { id: 'tool', type: 'tool_call', name: 'shell', status: 'completed' } });
+        }
+        timeline(sends === 2 && failureMode === 'recover'
+          ? { type: 'turn_completed' }
+          : { type: 'turn_failed', error: failureMode === 'interrupt'
+            ? 'HTTP 503; retry after 1 minute; token=secret' : 'HTTP 503; token=secret' });
+      },
+    };
+    const engine = createRouterEngine({ routesPath, connectClient: async () => ({ client }), discoverAlanFn: async () => [] });
+    try {
+      const conn = await engine.createRegistration().connect({ versions: [1], capabilities: [] });
+      const done = new Promise((resolve) => conn.onEvent((event) => {
+        events.push(event);
+        if (event.item?.message?.startsWith('Retrying') && failureMode === 'interrupt') {
+          void conn.send({ type: 'session.interrupt', sessionId: 'session', requestId: 'stop' });
+        }
+        if (event.type === 'session.turn' && event.state !== 'started') resolve(event.state);
+      }));
+      await conn.send({
+        type: 'session.open', requestId: 'open', sessionId: 'session',
+        config: { cwd: dir, env: { PASEO_AGENT_ID: 'front' } },
+        persistence: { version: 1, data: {
+          activeBackingAgentId: 'backing', activeCandidate: { provider: 'opencode', model: 'mistral/glm' },
+        } },
+      });
+      await conn.send({
+        type: 'session.prompt', sessionId: 'session',
+        prompt: { clientMessageId: 'message', input: { type: 'message', content: [{ type: 'text', text: 'Task' }] } },
+      });
+      assert.equal(await done, expectedState, failureMode);
+      assert.equal(sends, expectedSends, failureMode);
+      const retries = events.flatMap(({ item }) => item?.message?.startsWith('Retrying') ? [item.message] : []);
+      assert.deepEqual(retries, expectedSends === 2 || failureMode === 'interrupt'
+        ? [`Retrying mistral/glm 1/${retryLimit ?? 5} (HTTP 503)`] : []);
+    } finally {
+      await engine.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+for (const useLegacyPermission of [false, true]) {
+  test(`backing question acknowledgment preserves failed answers (legacy: ${useLegacyPermission})`, async () => {
+    const request = {
+      id: 'question', kind: 'question', name: 'Question',
+      input: { questions: [{ question: 'Choose', options: [{ label: 'One' }], custom: true }] },
+      metadata: { origin: 'opencode' },
+    };
+    const response = { behavior: 'allow', updatedInput: { answers: [['custom text']] } };
+    let timeline;
+    let attempts = 0;
+    let released = 0;
+    let legacy;
+    const client = {
+      async fetchAgent() { return { agent: { id: 'backing', status: 'idle' } }; },
+      subscribe(listener) { legacy = listener; return () => {}; },
+      subscribeAgentTimeline(id, listener) {
+        timeline = (event) => listener({ type: 'agent_stream', payload: { agentId: id, event } });
+        return Object.assign(() => { released += 1; }, { ready: Promise.resolve() });
+      },
+      async sendAgentMessage() {
+        if (!useLegacyPermission) timeline({ type: 'permission_requested', request });
+        legacy({ type: 'agent_permission_request', agentId: 'backing', request });
+      },
+      async respondToPermissionAndWait(agentId, requestId, answer) {
+        assert.deepEqual([agentId, requestId, answer], ['backing', 'question', response]);
+        if (++attempts === 1) throw new Error('transport failed');
+        return { agentId, requestId, resolution: answer };
+      },
+    };
+    if (useLegacyPermission) {
+      delete client.subscribeAgentTimeline;
+      const respond = client.respondToPermissionAndWait;
+      client.respondToPermission = async (...args) => {
+        await respond(...args);
+        queueMicrotask(() => legacy({ type: 'agent_permission_resolved', agentId: 'backing', requestId: 'question' }));
+      };
+      delete client.respondToPermissionAndWait;
+      timeline = (event) => legacy({ type: 'agent_stream', agentId: 'backing', event });
+    }
+    const engine = createRouterEngine({ routesPath: REPO_ROUTES_PATH, connectClient: async () => ({ client }), discoverAlanFn: async () => [] });
+    try {
+      const conn = await engine.createRegistration().connect({ versions: [1], capabilities: [] });
+      const events = [];
+      let ready;
+      const question = new Promise((resolve) => { ready = resolve; });
+      const done = new Promise((resolve) => conn.onEvent((event) => {
+        events.push(event);
+        if (event.type === 'session.permission') ready(event.request);
+        if (event.type === 'session.turn' && event.state === 'completed') resolve();
+      }));
+      await conn.send({
+        type: 'session.open', requestId: 'open', sessionId: 'session',
+        config: { cwd: import.meta.dirname, env: { PASEO_AGENT_ID: 'front' } },
+        persistence: { version: 1, data: {
+          activeBackingAgentId: 'backing', activeCandidate: { provider: 'opencode', model: 'mistral/glm' },
+        } },
+      });
+      await conn.send({
+        type: 'session.prompt', sessionId: 'session',
+        prompt: { clientMessageId: 'message', input: { type: 'message', content: [{ type: 'text', text: 'Task' }] } },
+      });
+      assert.deepEqual(await question, request);
+      assert.equal(events.filter(({ type }) => type === 'session.permission').length, 1);
+      const reply = { type: 'session.permission', sessionId: 'session', permissionId: 'question', response };
+      await assert.rejects(conn.send(reply), /did not confirm/);
+      assert.equal(events.filter(({ type }) => type === 'session.permission_resolved').length, 0);
+      await conn.send(reply);
+      assert.equal(events.filter(({ type }) => type === 'session.permission_resolved').length, 1);
+      timeline({ type: 'turn_completed' });
+      await done;
+      assert.equal(released, useLegacyPermission ? 0 : 1);
+      await assert.rejects(conn.send(reply), /no longer pending/);
+    } finally {
+      await engine.close();
+    }
+  });
+}
+
+test('Alan emits cumulative SSE text across chunk boundaries', async () => {
+  resetAlanCacheForTest();
+  const updates = [];
+  const text = '## Summary\nThe session is ready to continue from the current workspace.';
+  const chunks = [
+    `data: ${JSON.stringify({ choices: [{ delta: { content: text.slice(0, 15) } }] })}\r\n\r\n`,
+    `data: ${JSON.stringify({ choices: [{ delta: { content: text.slice(15) } }] })}\n\n`,
+    'data: [DONE]\n\n',
+  ].join('');
+  const result = await compactSessionForHandover({
+    routes: {},
+    env: { ALAN_API_KEY: 'test-key' },
+    onProgress: (update) => updates.push(update),
+    fetchImpl: async (url, init) => {
+      if (url.endsWith('/models')) return Response.json({ data: [{ id: 'gpt-oss-120b' }] });
+      assert.equal(JSON.parse(init.body).stream, true);
+      const body = new ReadableStream({
+        start(controller) {
+          const encoder = new TextEncoder();
+          controller.enqueue(encoder.encode(chunks.slice(0, 37)));
+          controller.enqueue(encoder.encode(chunks.slice(37)));
+          controller.close();
+        },
+      });
+      return new Response(body, { headers: { 'content-type': 'text/event-stream; charset=utf-8' } });
+    },
+  });
+  assert.equal(result.text, text);
+  assert.deepEqual(updates, [text.slice(0, 15), text, text]);
+});
+
+test('manual compaction blocks dispatch, can be canceled, and leaves the original agent usable', async () => {
+  let entered;
+  const started = new Promise((resolve) => { entered = resolve; });
+  let creates = 0;
+  const engine = createRouterEngine({
+    routesPath: REPO_ROUTES_PATH,
+    connectClient: async () => ({
+      client: {
+        async fetchAgent(id) { return { agent: { id, provider: 'opencode', cwd: import.meta.dirname, status: 'idle' } }; },
+        async createAgent() { creates += 1; },
+      },
+    }),
+    discoverAlanFn: async () => [],
+    gitStatusFn: async () => '',
+    compactFn: ({ onProgress, signal }) => {
+      onProgress('Partial handover');
+      entered();
+      return new Promise((resolve, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      });
+    },
+  });
+  try {
+    const conn = await engine.createRegistration().connect({ versions: [1], capabilities: [] });
+    const events = [];
+    conn.onEvent((event) => events.push(event));
+    await conn.send({
+      type: 'session.open', sessionId: 'session', requestId: 'open',
+      config: { cwd: import.meta.dirname, env: { PASEO_AGENT_ID: 'front' } },
+    });
+    const progress = [];
+    const release = engine.subscribeCompaction('front', (event) => progress.push(event));
+    const operation = engine.compactAgent({ agentId: 'front' });
+    await started;
+    await conn.send({
+      type: 'session.prompt', sessionId: 'session',
+      prompt: { clientMessageId: 'blocked', input: { type: 'message', content: [{ type: 'text', text: 'Task' }] } },
+    });
+    assert.equal(events.at(-1).result.type, 'failed');
+    assert.equal(engine.cancelCompaction('front'), true);
+    await assert.rejects(operation, { name: 'AbortError' });
+    assert.equal(engine.cancelCompaction('front'), false);
+    assert.deepEqual(progress.map(({ status, text }) => [status, text]), [
+      ['loading', ''], ['loading', 'Partial handover'], ['canceled', 'Partial handover'],
+    ]);
+    assert.equal(creates, 0);
+    release();
+  } finally {
+    await engine.close();
   }
 });

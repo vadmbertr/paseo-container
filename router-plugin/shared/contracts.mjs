@@ -1,4 +1,4 @@
-import { defineRpc } from '@getpaseo/plugin';
+import { defineRpc, defineSubscription } from '@getpaseo/plugin';
 import { z } from 'zod';
 
 export const routerStatusRpc = defineRpc({
@@ -32,6 +32,24 @@ export const routerResetRpc = defineRpc({
   }),
 });
 
+export const routerCompactionRpc = defineSubscription({
+  name: 'router.compaction',
+  input: z.object({ agentId: z.string().min(1) }),
+  event: z.object({
+    id: z.string(),
+    agentId: z.string(),
+    status: z.enum(['loading', 'completed', 'failed', 'canceled']),
+    trigger: z.enum(['manual', 'auto']),
+    text: z.string(),
+  }),
+});
+
+export const routerCancelCompactionRpc = defineRpc({
+  name: 'router.cancel_compaction',
+  input: z.object({ agentId: z.string().min(1) }),
+  output: z.object({ canceled: z.boolean() }),
+});
+
 export const routerCompactRpc = defineRpc({
   name: 'router.compact',
   input: z.object({
@@ -46,6 +64,7 @@ export const routerCompactRpc = defineRpc({
     agentId: z.string(),
     previousAgentId: z.string().optional(),
     compactedBy: z.string(),
+    summary: z.string(),
     provider: z.string(),
     model: z.string().nullable(),
   }),
@@ -66,6 +85,7 @@ export const routerSwitchRpc = defineRpc({
     agentId: z.string(),
     previousAgentId: z.string().optional(),
     compactedBy: z.string(),
+    summary: z.string(),
     provider: z.string(),
     model: z.string().nullable(),
   }),
