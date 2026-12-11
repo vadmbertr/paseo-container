@@ -68,7 +68,9 @@ RUN git clone --depth 1 --branch "${PASEO_ECOLOGITS_VERSION}" \
 COPY config/ /opt/paseo-box-config/
 COPY router-plugin/ /opt/paseo-box/router-plugin/
 COPY router/ /opt/paseo-box/router/
-RUN chmod 755 /opt/paseo-box/router/paseo-role.mjs /opt/paseo-box/router/paseo-router.mjs \
+# Local build contexts can carry owner-only modes on source files.
+RUN chmod -R a+rX /opt/paseo-box/router-plugin /opt/paseo-box/router \
+    && chmod 755 /opt/paseo-box/router/paseo-role.mjs /opt/paseo-box/router/paseo-router.mjs \
     && ln -s /opt/paseo-box/router-plugin /opt/paseo-box-router \
     && ln -s /opt/paseo-box/router/paseo-role.mjs /usr/local/bin/paseo-role \
     && ln -s /opt/paseo-box/router/paseo-router.mjs /usr/local/bin/paseo-router
