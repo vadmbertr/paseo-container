@@ -4,6 +4,7 @@ import { alanParamScore } from '../router-plugin/server/core.mjs';
 import { launchRole } from './paseo-role.mjs';
 
 const modeLists = {
+  codex: [{ id: 'auto' }, { id: 'full-access', isUnattended: true }],
   opencode: [{ id: 'build' }, { id: 'plan' }, { id: 'orchestrator' }],
   vibe: [
     { id: 'ask' },
@@ -290,4 +291,26 @@ test('rejects an unattended plan that lost its enforced read-only options', asyn
   client.createAgent = async (config) => ({ ...await create(config), options: { auto_accept: true } });
   await assert.rejects(launch(), /No prompt sent/);
   assert.equal(calls.some(([operation]) => operation === 'send'), false);
+});
+
+test('Codex specialists suppress synthetic plan approval only for unattended read-only work', async () => {
+  for (const [mode, parentOptions, expectedOptions] of [
+    ['orchestrator', { auto_accept: true }, { plan_mode: false, sandbox_mode: 'read-only', approval_policy: 'never' }],
+    ['build', { auto_accept: false }, { plan_mode: true, sandbox_mode: 'read-only' }],
+  ]) {
+    const { calls, launch } = fixture('opencode', mode, 'codex', 'plan', 'explorer', parentOptions);
+    await launch();
+    assert.deepEqual(calls.find(([operation]) => operation === 'create'), [
+      'create', mode === 'orchestrator' ? 'full-access' : 'auto', expectedOptions,
+    ]);
+    assert.equal(calls.filter(([operation]) => operation === 'send').length, 1);
+  }
+});
+
+test('launcher rejects an unattended Codex child if Plan mode was re-enabled', async () => {
+  const { calls, client, launch } = fixture('opencode', 'orchestrator', 'codex', 'plan', 'explorer', { auto_accept: true });
+  const create = client.createAgent;
+  client.createAgent = async (config) => ({ ...await create(config), options: { ...config.providerOptions, plan_mode: true } });
+  await assert.rejects(launch(), /No prompt sent/);
+  assert.equal(calls.filter(([operation]) => operation === 'send').length, 0);
 });

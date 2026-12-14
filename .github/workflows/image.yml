@@ -30,7 +30,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Test router and runtime scripts
-        run: node --test router/paseo-role.test.mjs router-plugin/test/router.test.mjs router-plugin/test/role-completion.test.mjs config/opencode/plugins/alan-models/alan-models.test.mjs test/runtime.test.mjs
+        run: node --test router/paseo-role.test.mjs router-plugin/test/router.test.mjs router-plugin/test/role-completion.test.mjs router-plugin/test/conversation.test.mjs config/opencode/plugins/alan-models/alan-models.test.mjs test/runtime.test.mjs
 
       - name: Set image tags
         run: |

@@ -1,5 +1,6 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { readFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import {
   DEFAULT_COMPACTOR_CANDIDATES,
   discoverAlanModelIds,
@@ -35,7 +36,11 @@ async function readRoutesSafe(routesPath: string) {
 export default function contribute(server: PluginServerContext) {
   const routesPath = process.env.PASEO_ROLE_ROUTES ?? DEFAULT_ROUTES_PATH;
   const healthStore = createHealthStore();
-  const engine = createRouterEngine({ routesPath, healthStore });
+  const engine = createRouterEngine({
+    routesPath,
+    healthStore,
+    conversationDirectory: join(dirname(healthStore.filePath), "router-conversations"),
+  });
 
   server.registerProvider(engine.createRegistration());
 

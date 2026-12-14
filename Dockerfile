@@ -81,7 +81,7 @@ COPY config/opencode-xerj.json /etc/opencode/opencode.json
 # public download endpoint is used. The token is passed as a build secret so it
 # never lands in image layers or build args.
 ARG TARGETARCH
-ARG PASEO_TUI_VERSION=v0.1.1
+ARG PASEO_TUI_VERSION=v0.1.2
 ARG PASEO_TUI_REPO=vadmbertr/paseo-tui
 RUN --mount=type=secret,id=gh_token \
     set -eu; \

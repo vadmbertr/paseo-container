@@ -308,7 +308,8 @@ export function childOptions(provider, access) {
   if (provider === 'opencode' || provider === 'vibe') return { auto_accept: access === 'full-access' };
   if (provider === 'codex') {
     if (access === 'full-access') return { sandbox_mode: 'danger-full-access' };
-    if (access === 'unattended-plan') return { ...codexPlanOptions, approval_policy: 'never' };
+    // Codex Plan mode emits a synthetic implementation approval even with approval_policy: never.
+    if (access === 'unattended-plan') return { plan_mode: false, sandbox_mode: 'read-only', approval_policy: 'never' };
     return access === 'plan' ? codexPlanOptions : { sandbox_mode: 'workspace-write' };
   }
 }
@@ -318,7 +319,7 @@ export function matchesChildPermissions(child, access) {
   const { provider, options } = child;
   if (access === 'unattended-plan') {
     if (provider === 'codex') {
-      return options?.plan_mode === true && options.sandbox_mode === 'read-only' && options.approval_policy === 'never';
+      return options?.plan_mode !== true && options?.sandbox_mode === 'read-only' && options.approval_policy === 'never';
     }
     return provider === 'opencode' && options?.auto_accept === true
       && Object.entries(openCodeReadOnlyPermissions).every(([key, action]) => options.permission?.[key] === action);

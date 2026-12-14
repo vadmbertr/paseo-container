@@ -849,6 +849,138 @@ test('router retries clean terminal failures, honors the retry limit, and stops 
   }
 });
 
+for (const scenario of ['quiet wait', 'delegation', 'dropped stream', 'missed terminal', 'lost acknowledgment', 'unresolved send',
+  'unready subscription', 'genuine failure', 'canceled wait', 'human question']) {
+  test(`backing watchdog reconciles ${scenario}`, { timeout: 5_000 }, async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'paseo-watchdog-'));
+    const routesPath = join(dir, 'routes.json');
+    await writeFile(routesPath, JSON.stringify({
+      router: { recovery: { stallTimeoutMs: 15 } },
+      roles: { orchestrator: { candidates: [{ provider: 'opencode', model: 'mistral/glm' }] } },
+    }));
+    const events = [];
+    const question = { id: 'human-question', kind: 'question', name: 'Question', input: {} };
+    let status = 'idle';
+    let pendingPermissions = [];
+    let promptId;
+    let stream;
+    let sends = 0;
+    let cancels = 0;
+    let polls = 0;
+    let lastError;
+    const secondPoll = Promise.withResolvers();
+    const snapshot = () => ({ id: 'backing', status, pendingPermissions, lastError });
+    const client = {
+      async fetchAgent() {
+        const agent = snapshot();
+        if (sends && ++polls === 2) secondPoll.resolve();
+        return { agent };
+      },
+      async fetchAgentTimeline() {
+        const entries = promptId && ['missed terminal', 'dropped stream', 'genuine failure'].includes(scenario) ? [
+          { item: { type: 'tool_call', callId: `paseo-agent-message:${promptId}` } },
+          { item: { type: 'assistant_message', messageId: 'reply', text: 'Recovered answer' } },
+          { item: { type: 'tool_call', agentMessage: { event: 'message' } } },
+          { item: { type: 'assistant_message', messageId: 'later-reply', text: 'Different turn' } },
+        ] : [];
+        return { agent: snapshot(), entries };
+      },
+      subscribeAgentTimeline(id, listener) {
+        stream = (event) => listener({ type: 'agent_stream', payload: { agentId: id, event } });
+        return Object.assign(() => {}, {
+          ready: scenario === 'unready subscription' ? Promise.reject(new Error('subscription lost')) : Promise.resolve(),
+        });
+      },
+      async sendAgentMessage(id, text, { messageId }) {
+        sends += 1;
+        promptId = messageId;
+        if (scenario === 'lost acknowledgment') throw new Error('lost send acknowledgment');
+        if (scenario === 'unresolved send') return new Promise(() => {});
+        if (scenario === 'human question') pendingPermissions = [question];
+        if (scenario === 'genuine failure') {
+          status = 'error';
+          lastError = 'HTTP 503 during execution';
+        }
+        if (['quiet wait', 'delegation', 'dropped stream', 'canceled wait', 'human question'].includes(scenario)) {
+          status = 'running';
+        }
+        if (scenario === 'delegation') stream({
+          type: 'timeline', item: { id: 'delegate', type: 'tool_call', name: 'wait_for_agents', status: 'running' },
+        });
+        return { deliveryStatus: 'queued' };
+      },
+      async cancelAgent(id) {
+        assert.equal(id, 'backing');
+        cancels += 1;
+      },
+      async respondToPermissionAndWait() {
+        pendingPermissions = [];
+      },
+    };
+    const engine = createRouterEngine({ routesPath, connectClient: async () => ({ client }), discoverAlanFn: async () => [] });
+    try {
+      const conn = await engine.createRegistration().connect({ versions: [1], capabilities: [] });
+      const done = Promise.withResolvers();
+      conn.onEvent((event) => {
+        events.push(event);
+        if (event.type === 'session.turn' && event.state !== 'started') done.resolve(event);
+      });
+      await conn.send({
+        type: 'session.open', requestId: 'open', sessionId: 'session',
+        config: { cwd: dir, env: { PASEO_AGENT_ID: 'front' } },
+        persistence: { version: 1, data: {
+          activeBackingAgentId: 'backing', activeCandidate: { provider: 'opencode', model: 'mistral/glm' },
+        } },
+      });
+      await conn.send({
+        type: 'session.prompt', sessionId: 'session',
+        prompt: { clientMessageId: 'message', input: { type: 'message', content: [{ type: 'text', text: 'Task' }] } },
+      });
+
+      if (['quiet wait', 'delegation', 'dropped stream', 'canceled wait', 'human question'].includes(scenario)) {
+        await secondPoll.promise;
+        assert.equal(events.filter(({ type }) => type === 'session.turn').length, 1);
+        if (scenario === 'canceled wait') {
+          await conn.send({ type: 'session.interrupt', sessionId: 'session', requestId: 'stop' });
+        } else {
+          if (scenario === 'human question') {
+            assert.deepEqual(events.filter(({ type }) => type === 'session.permission').map(({ request }) => request), [question]);
+            await conn.send({
+              type: 'session.permission', sessionId: 'session', permissionId: question.id, response: { behavior: 'allow' },
+            });
+          }
+          status = 'idle';
+          if (scenario !== 'dropped stream') stream({ type: 'turn_completed' });
+        }
+      }
+
+      const terminal = await done.promise;
+      assert.equal(sends, scenario === 'unready subscription' ? 0 : 1);
+      if (scenario === 'canceled wait') {
+        assert.equal(terminal.state, 'canceled');
+        assert.equal(cancels, 1);
+      } else if (['unresolved send', 'lost acknowledgment', 'unready subscription', 'genuine failure'].includes(scenario)) {
+        assert.equal(terminal.state, 'failed');
+        assert.match(terminal.error.message, {
+          'unresolved send': /backing:.*prompt dispatch is unconfirmed.*daemon reports idle/,
+          'lost acknowledgment': /backing:.*lost send acknowledgment.*daemon reports idle/,
+          'unready subscription': /backing: subscription lost/,
+          'genuine failure': /HTTP 503 during execution/,
+        }[scenario]);
+      } else {
+        assert.equal(terminal.state, 'completed');
+        if (scenario === 'missed terminal' || scenario === 'dropped stream') {
+          assert.equal(events.filter(({ item }) => item?.text === 'Recovered answer').length, 1);
+          assert.ok(!events.some(({ item }) => item?.text === 'Different turn'));
+        }
+      }
+    } finally {
+      await engine.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+}
+
 for (const useLegacyPermission of [false, true]) {
   test(`backing question acknowledgment preserves failed answers (legacy: ${useLegacyPermission})`, async () => {
     const request = {

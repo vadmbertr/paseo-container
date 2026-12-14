@@ -31,6 +31,7 @@ import {
 } from './core.mjs';
 import { connectLocalPaseoClient } from './daemon-client.mjs';
 import { classifyFailure, parseRetryAfterMs, summarizeRetryError, transientRetryCount } from './errors.mjs';
+import { appendConversation, conversationFile, prepareConversationDirectory, readConversation, recoverConversation } from './conversation.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -282,6 +283,7 @@ export function createRouterEngine({
   discoverAlanFn = discoverAlanModelIds,
   gitStatusFn = readGitStatusSummary,
   policyLoader = loadDaemonPolicyText,
+  conversationDirectory,
   env = process.env,
 } = {}) {
   let daemonClientPromise = null;
@@ -1006,6 +1008,9 @@ export function createRouterEngine({
 
         async function runBackingTurn({ client, session, backingAgentId, promptText, stallTimeoutMs }) {
           const toolCalls = new Map();
+          const assistantSnapshots = new Map();
+          const messageId = randomUUID();
+          const settled = Promise.withResolvers();
           if (session.canceledByUser) return { status: 'canceled' };
           let lastAssistantText = '';
           let done = false;
@@ -1014,6 +1019,12 @@ export function createRouterEngine({
           let unsubTimeline = null;
           let usageSubscription;
           let requestedPermission = false;
+          let sendStarted = false;
+          let deliveryConfirmed = false;
+          let sendError;
+          let reconciling = false;
+          const matchesDispatch = (item) => (item.type === 'user_message' && item.clientMessageId === messageId)
+            || (item.type === 'tool_call' && item.callId === `paseo-agent-message:${messageId}`);
           const hasPendingPermission = () => [...session.pendingPermissions.values()].some(({ agentId }) => agentId === backingAgentId);
           const releasePermissions = () => {
             unsubEvents();
@@ -1027,6 +1038,7 @@ export function createRouterEngine({
             const finish = (outcome) => {
               if (done) return;
               done = true;
+              settled.resolve();
               if (stallTimer) clearTimeout(stallTimer);
               if (!hasPendingPermission()) releasePermissions();
               if (usageSubscription) void usageSubscription.release().catch(() => {});
@@ -1040,15 +1052,94 @@ export function createRouterEngine({
             };
 
             const bumpStall = () => {
-              if (stallTimer) clearTimeout(stallTimer);
-              if (done || hasPendingPermission()) return;
-              stallTimer = setTimeout(() => {
-                finish({
-                  status: 'failed',
-                  uncertain: true,
-                  error: { message: `Backing orchestrator stalled with no activity for ${Math.round(stallTimeoutMs / 1000)}s`, code: 'STALL_TIMEOUT' },
-                });
-              }, stallTimeoutMs);
+              clearTimeout(stallTimer);
+              if (!done && sendStarted) stallTimer = setTimeout(() => void reconcile(), stallTimeoutMs);
+            };
+
+            const reconcile = async () => {
+              if (done || reconciling) return;
+              reconciling = true;
+              const scheduledTimer = stallTimer;
+              let agent;
+              let inspectionError;
+              let recoveredItems = [];
+              try {
+                const snapshot = await bounded(() => client.fetchAgent(backingAgentId), 5_000);
+                if (snapshot?.error) throw new Error(snapshot.error);
+                agent = snapshot?.agent;
+                if (['idle', 'error'].includes(agent?.status) && !agent.activeTurn
+                  && typeof client.fetchAgentTimeline === 'function') {
+                  const tail = await bounded(() => client.fetchAgentTimeline(backingAgentId, { limit: 100, wholeTurns: true }), 5_000);
+                  if (tail?.error) throw new Error(tail.error);
+                  agent = tail?.agent ?? agent;
+                  const entries = tail?.entries ?? [];
+                  const submittedIndex = entries.findIndex(({ item }) => matchesDispatch(item));
+                  if (submittedIndex >= 0 && !done && scheduledTimer === stallTimer) {
+                    // Provenance sends acknowledge queue admission, not prompt dispatch.
+                    const submitted = entries[submittedIndex];
+                    deliveryConfirmed ||= Boolean(submitted.turnId) || submitted.item.type === 'tool_call'
+                      || agent.status === 'error';
+                    if (submitted.turnId) recoveredItems = entries.filter(({ turnId }) => turnId === submitted.turnId);
+                    else {
+                      // The pinned daemon exposes projected rows without turn IDs.
+                      for (const entry of entries.slice(submittedIndex + 1)) {
+                        if (entry.item.type === 'user_message' || entry.item.agentMessage) break;
+                        recoveredItems.push(entry);
+                      }
+                    }
+                  }
+                }
+              } catch (error) {
+                inspectionError = error.message;
+              } finally {
+                reconciling = false;
+              }
+              if (done) return;
+              if (scheduledTimer !== stallTimer) {
+                bumpStall();
+                return;
+              }
+
+              if (Array.isArray(agent?.pendingPermissions)) {
+                const pending = new Set(agent.pendingPermissions.map(({ id }) => id));
+                for (const [id, request] of session.pendingPermissions) {
+                  if (request.agentId === backingAgentId && !pending.has(id)) resolvePermission(id);
+                }
+                for (const request of agent.pendingPermissions) requestPermission(request);
+              }
+              if (hasPendingPermission() || agent?.status === 'running' || agent?.activeTurn) {
+                bumpStall();
+                return;
+              }
+              if (deliveryConfirmed) {
+                if (agent?.status === 'error' || agent?.lastError) {
+                  // Missed events may include side effects, so this failure must bypass failover.
+                  finish({ status: 'failed', stopRouting: true, error: { message: agent.lastError ?? 'Backing turn failed' } });
+                  return;
+                }
+                if (agent?.status === 'idle' && !agent.archivedAt && !agent.providerUnavailable) {
+                  for (const { item } of recoveredItems) {
+                    if (item.type !== 'assistant_message') continue;
+                    const id = item.messageId && `${backingAgentId}:${item.messageId}`;
+                    const streamed = assistantSnapshots.get(id) ?? '';
+                    if (item.text.startsWith(streamed) && item.text !== streamed) {
+                      handleStreamEvent({ type: 'timeline', item: { ...item, text: item.text.slice(streamed.length) } });
+                    }
+                  }
+                  publishUsage(session, agent.lastUsage);
+                  finish({ status: 'completed' });
+                  return;
+                }
+              }
+
+              const quiet = `No backing events for ${stallTimeoutMs}ms${deliveryConfirmed ? '' : ' and prompt dispatch is unconfirmed'}`;
+              const state = inspectionError ? `daemon inspection failed (${inspectionError})`
+                : agent ? `daemon reports ${agent.status}` : 'backing agent is missing';
+              finish({
+                status: 'failed',
+                uncertain: true,
+                error: { message: `${sendError ?? quiet}; ${state}` },
+              });
             };
 
             const resolvePermission = (requestId) => {
@@ -1083,13 +1174,11 @@ export function createRouterEngine({
               if (!ev || typeof ev !== 'object') return;
               if (ev.type === 'permission_requested') return requestPermission(ev.request);
               if (ev.type === 'permission_resolved') return resolvePermission(ev.requestId);
-              if (done) return;
+              if (done || !sendStarted) return;
               bumpStall();
               if (ev.type === 'timeline' && ev.item) {
                 const raw = ev.item;
-                if (raw.type === 'assistant_message' && typeof raw.text === 'string') {
-                  lastAssistantText = raw.text;
-                }
+                if (matchesDispatch(raw) && ev.turnId) deliveryConfirmed = true;
                 if (raw.type === 'tool_call') {
                   const key = raw.callId ?? raw.id ?? randomUUID();
                   toolCalls.set(key, {
@@ -1099,7 +1188,14 @@ export function createRouterEngine({
                   });
                 }
                 const mapped = mapStreamItemToProviderItem(backingAgentId, raw);
-                if (mapped) {
+                if (mapped?.type === 'assistant_message' && mapped.text) {
+                  const id = mapped.messageId ?? mapped.id;
+                  const chunk = { ...mapped, id };
+                  const text = (assistantSnapshots.get(id) ?? '') + chunk.text;
+                  assistantSnapshots.set(id, text);
+                  lastAssistantText = text;
+                  session.emitConversation(chunk, { ...chunk, text });
+                } else if (mapped) {
                   emit({ type: 'timeline.item', sessionId: session.id, item: mapped });
                 }
                 return;
@@ -1145,12 +1241,10 @@ export function createRouterEngine({
             session.activeBackingInterrupt = async () => {
               session.canceledByUser = true;
               if (typeof client.cancelAgent === 'function') {
-                await client.cancelAgent(backingAgentId).catch(() => {});
+                await bounded(() => client.cancelAgent(backingAgentId), 5_000).catch(() => {});
               }
               finish({ status: 'canceled' });
             };
-
-            bumpStall();
 
             Promise.resolve()
               .then(async () => {
@@ -1182,32 +1276,34 @@ export function createRouterEngine({
                       }
                     }
                   });
-                  if (unsubTimeline?.ready) await bounded(() => unsubTimeline.ready, 5_000).catch(() => {});
+                  if (unsubTimeline?.ready) await bounded(() => unsubTimeline.ready, 5_000);
                 }
                 if (done || session.canceledByUser) return;
-                await bounded(
-                  () => client.sendAgentMessage(backingAgentId, promptText, {
-                    sourceAgentId: session.frontAgentId ?? backingAgentId,
-                  }),
+                sendStarted = true;
+                bumpStall();
+                const receipt = await bounded(
+                  () => Promise.race([
+                    client.sendAgentMessage(backingAgentId, promptText, {
+                      sourceAgentId: session.frontAgentId ?? backingAgentId,
+                      messageId,
+                    }),
+                    settled.promise,
+                  ]),
                   DEFAULT_TIMEOUT_MS,
                 );
+                if (!done) deliveryConfirmed ||= receipt?.deliveryStatus !== 'queued';
               })
-              .catch(async (err) => {
-                // Verify whether the turn actually started before treating send failure as clean.
-                try {
-                  const snap = await bounded(() => client.fetchAgent(backingAgentId), 5_000);
-                  if (snap?.agent?.status === 'running') {
-                    // Turn actually started; wait for stream events.
-                    return;
-                  }
-                } catch {
-                  // Ignore inspection failure.
+              .catch((error) => {
+                if (!sendStarted) {
+                  finish({
+                    status: 'failed',
+                    stopRouting: true,
+                    error: { message: `Could not subscribe to backing agent ${backingAgentId}: ${error.message}. Prompt was not sent.` },
+                  });
+                  return;
                 }
-                finish({
-                  status: 'failed',
-                  uncertain: true,
-                  error: { message: err?.message || 'Failed to deliver prompt to backing orchestrator' },
-                });
+                sendError = `Prompt delivery was not acknowledged (${error.message})`;
+                void reconcile();
               });
           });
         }
@@ -1287,8 +1383,9 @@ export function createRouterEngine({
               const result = await runBackingTurn({ client, session, backingAgentId, promptText, stallTimeoutMs });
               if (session.canceledByUser) return { status: 'canceled' };
               if (result.uncertain) {
-                throw new Error('The backing turn may still have run. Inspect its activity before retrying the request.');
+                throw new Error(`Backing agent ${backingAgentId}: ${result.error.message}. The turn may have run. Inspect its activity before retrying.`);
               }
+              if (result.stopRouting) throw new Error(result.error.message);
               if (!result.terminalFailure || result.requestedPermission || result.toolCalls.length
                 || result.assistantReply || attempt >= maxRetries) return result;
               const failure = classifyFailure(result.error);
@@ -1653,6 +1750,31 @@ export function createRouterEngine({
                 turnQueue: Promise.resolve(),
                 emit,
                 publishMetrics: (routes) => publishMetrics(session, routes),
+                emitConversation(chunk, item = chunk) {
+                  const timestamp = new Date().toISOString();
+                  if (session.conversationFile) {
+                    try {
+                      appendConversation(session.conversationFile, [{ item: chunk, timestamp }]);
+                    } catch (error) {
+                      session.warnConversation(error);
+                    }
+                  }
+                  emit({ type: 'timeline.item', sessionId: session.id, item, timestamp });
+                },
+                warnConversation(error) {
+                  if (session.conversationWarning) return;
+                  session.conversationWarning = true;
+                  emit({
+                    type: 'timeline.item',
+                    sessionId: session.id,
+                    item: {
+                      id: `router-conversation-warning:${randomUUID()}`,
+                      type: 'notification',
+                      level: 'warning',
+                      message: `Router conversation storage is unavailable: ${error.message}`,
+                    },
+                  });
+                },
                 emitPersistence() {
                   emit({
                     type: 'session.persistence',
@@ -1684,6 +1806,35 @@ export function createRouterEngine({
                 cwd: input.config.cwd,
                 title: input.config.title ?? 'Orchestrator Router',
               });
+              if (conversationDirectory && session.frontAgentId && input.config.persist !== false) {
+                try {
+                  prepareConversationDirectory(conversationDirectory);
+                  session.conversationFile = conversationFile(conversationDirectory, session.frontAgentId);
+                } catch (error) {
+                  session.warnConversation(error);
+                }
+              }
+              if (input.history === 'replay') {
+                let entries;
+                try {
+                  entries = session.conversationFile && readConversation(session.conversationFile);
+                } catch (error) {
+                  session.warnConversation(error);
+                }
+                if (!entries) {
+                  const hasBacking = state.backingHistory.length > 0 || state.activeBackingAgentId;
+                  const client = hasBacking ? await bounded(getClient, 3_000).catch(() => undefined) : undefined;
+                  entries = await recoverConversation(session, client);
+                  if (session.conversationFile && !session.conversationWarning) {
+                    try {
+                      appendConversation(session.conversationFile, entries);
+                    } catch (error) {
+                      session.warnConversation(error);
+                    }
+                  }
+                }
+                for (const entry of entries) emit({ ...entry, type: 'timeline.item', sessionId: session.id });
+              }
               emitConfig(session);
               const routes = await loadRoutes(routesPath).catch(() => ({}));
               await publishMetrics(session, routes);
@@ -1723,16 +1874,18 @@ export function createRouterEngine({
                 clientMessageId: input.prompt.clientMessageId,
                 result: { type: 'turn', turnId },
               });
-              emit({
-                type: 'timeline.item',
-                sessionId: input.sessionId,
-                item: {
-                  id: `user:${input.prompt.clientMessageId}`,
-                  type: 'user_message',
-                  text: userText,
-                  clientMessageId: input.prompt.clientMessageId,
-                },
-              });
+              const userItem = {
+                id: `user:${input.prompt.clientMessageId}`,
+                messageId: input.prompt.clientMessageId,
+                type: 'user_message',
+                text: userText,
+                clientMessageId: input.prompt.clientMessageId,
+              };
+              if (/^<paseo-system(?:>| version="1" kind="(?!user-message"))[\s\S]*\n<\/paseo-system>$/.test(userText)) {
+                emit({ type: 'timeline.item', sessionId: session.id, item: userItem });
+              } else {
+                session.emitConversation(userItem);
+              }
               emit({ type: 'session.turn', sessionId: input.sessionId, turnId, state: 'started' });
               let finished = false;
               const emitTurnEvent = (event) => {
