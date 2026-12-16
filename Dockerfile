@@ -52,8 +52,13 @@ RUN set -eu; \
 RUN opencode --version \
     && vibe-acp --version
 
+# XERJ is pinned so revision-addressable image tags are reproducible: the
+# data-dir format is tied to the binary version, and an older binary refuses to
+# open a volume written by a newer one (format 4 needs rc.105 or later).
+ARG XERJ_VERSION=v1.0.0-rc.105
 RUN curl -fsSL https://xerj.org/get \
-    | XERJ_INSTALL_DIR=/usr/local/bin sh
+    | XERJ_INSTALL_DIR=/usr/local/bin XERJ_VERSION="${XERJ_VERSION}" sh \
+    && xerj --version
 
 ARG PASEO_ECOLOGITS_VERSION=v0.1.1
 ARG PASEO_ECOLOGITS_REPO=vadmbertr/paseo-ecologits
