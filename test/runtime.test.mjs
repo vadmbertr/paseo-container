@@ -331,6 +331,7 @@ printf '%s\\n' "$@" > ${JSON.stringify(argvFile)}
         PATH: `${fakeBin}:${BASE_PATH}`,
         HOME: fakeHome,
         PASEO_HOME: join(fakeHome, '.paseo'),
+        PASEO_LISTEN: '127.0.0.1:auto',
         PASEO_BOX_CONFIG_DIR: join(REPO, 'config'),
         PASEO_PASSWORD: 'pw1',
         PASEO_TUI_TERMINAL_SHELL: '/bin/fish',
@@ -648,7 +649,7 @@ esac
     assert.match(calls, /exec --user paseo testpaseo node --input-type=module -e [\s\S]*refreshProvidersSnapshot[\s\S]* -- vibe/);
     assert.match(calls, /exec --user paseo testpaseo node --input-type=module -e [\s\S]*refreshProvidersSnapshot[\s\S]* -- opencode/);
 
-    const runPcInPty = () =>
+    const runPcInPty = (env = docEnv) =>
       spawnSync(
         PYTHON3,
         [
@@ -656,7 +657,7 @@ esac
           'import os, pty, subprocess, sys; m, s = pty.openpty(); rc = subprocess.run(sys.argv[1:], stdin=s, stdout=s, stderr=s).returncode; os.close(s); os.close(m); raise SystemExit(rc)',
           join(box, 'pc'),
         ],
-        { env: { ...docEnv, PATH: `${docBin}:${cleanBin}:/usr/bin` }, encoding: 'utf8' },
+        { env, encoding: 'utf8' },
       );
 
     // 2. Opening TUI on an already-running container triggers a detached all-provider refresh.
@@ -707,6 +708,16 @@ done
       const appCalls = await readFile(appCallsLog, 'utf8');
       assert.match(appCalls, /vibe-acp --setup/);
       assert.match(appCalls, /refreshProvidersSnapshot[\s\S]* -- vibe/);
+
+      await writeFile(
+        join(box, 'home', '.paseo', 'paseo.pid'),
+        JSON.stringify({ listen: '127.0.0.1:41234' }),
+      );
+      res = runPcInPty(appEnv);
+      assert.equal(res.status, 0, res.stderr);
+      const tuiCall = (await readFile(appCallsLog, 'utf8')).split('\n')
+        .find((call) => call.endsWith('/usr/local/bin/paseo-box-tui') && !call.includes('test -x'));
+      assert.match(tuiCall, / --env PASEO_LISTEN=127\.0\.0\.1:auto /);
     } finally {
       spawnSync(join(box, 'pc'), ['stop'], { env: appEnv, encoding: 'utf8' });
     }

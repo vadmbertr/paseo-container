@@ -165,6 +165,9 @@ apptainer_run() {
     shift 2
     apptainer_prepare_dirs
     apptainer_build_args
+    if [[ "${1:-}" == /usr/local/bin/paseo-box-tui ]]; then
+        apptainer_args+=(--env PASEO_LISTEN=127.0.0.1:auto)
+    fi
     local env_prefix=()
     if [[ -n "${PASEO_PASSWORD:-}" ]]; then
         env_prefix+=(APPTAINERENV_PASEO_PASSWORD="$PASEO_PASSWORD")
