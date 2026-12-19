@@ -267,7 +267,12 @@ echo "exec-ok"
     const calls = (await readFile(callsLog, 'utf8')).trim().split('\n');
     assert.match(calls[0], /^PW_ENV=env-secret-value\|/);
     assert.doesNotMatch(calls[0], /ARGS=.*env-secret-value/);
-    assert.match(calls[0], /--containall/);
+    for (const call of calls) {
+      assert.match(call, / --contain --cleanenv --ipc /);
+      assert.doesNotMatch(call, / --(?:containall|pid)(?: |$)/);
+      assert.ok(call.includes(` --home ${box}/home:/home/paseo `));
+      assert.doesNotMatch(call, / --env HOME=/);
+    }
     assert.match(calls[0], new RegExp(`--bind ${runDir}/sock:/home/paseo/\\.paseo/terminal-worker/sock:rw`));
     assert.match(calls[0], new RegExp(`--bind ${xerjDir}:/home/paseo/\\.local/share/xerj:rw`));
     assert.match(calls[0], /--bind \/data\/proj:\/workspace:rw/);

@@ -125,7 +125,8 @@ apptainer_prepare_dirs() {
 
 apptainer_build_args() {
     apptainer_args=(
-        --containall
+        # Paseo checks the daemon's PID from separate apptainer exec calls.
+        --contain --cleanenv --ipc
         --workdir "$BOX/home/tmp"
         --home "$BOX/home:/home/paseo"
         --bind "$APPTAINER_SOCK_DIR:/home/paseo/.paseo/terminal-worker/sock:rw"
@@ -147,7 +148,6 @@ apptainer_build_args() {
         apptainer_args+=(--env-file "$BOX/secrets.env")
     fi
     apptainer_args+=(
-        --env HOME=/home/paseo
         --env PASEO_HOME=/home/paseo/.paseo
         --env XDG_CONFIG_HOME=/home/paseo/.config
         --env XDG_DATA_HOME=/home/paseo/.local/share
