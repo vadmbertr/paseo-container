@@ -200,4 +200,6 @@ files, restart the container so it picks up the changes. The project mounts,
 ./build.sh sync && ./pc restart && ./pc
 ```
 
-The [Dockerfile](Dockerfile) pins Paseo and installs the prebuilt `paseo-tui` release.
+The [Dockerfile](Dockerfile) pins Paseo and installs the latest stable `paseo-tui` release.
+Use `--build-arg PASEO_TUI_VERSION=v0.1.3` to select an exact release, or
+`docker build --no-cache -t paseo-box:local .` to refresh a cached local build.

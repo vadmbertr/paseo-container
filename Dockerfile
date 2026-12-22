@@ -81,12 +81,10 @@ RUN chmod -R a+rX /opt/paseo-box/router-plugin /opt/paseo-box/router \
     && ln -s /opt/paseo-box/router/paseo-router.mjs /usr/local/bin/paseo-router
 COPY --chmod=755 config/pc-xerj /usr/local/bin/pc-xerj
 COPY config/opencode-xerj.json /etc/opencode/opencode.json
-# paseo-tui: prebuilt release binaries from vadmbertr/paseo-tui. When a token
-# is provided, the GitHub API is used to resolve asset URLs; otherwise the
-# public download endpoint is used. The token is passed as a build secret so it
-# never lands in image layers or build args.
+# Resolve one release for the binary and its checksums. The optional GitHub
+# token is a build secret.
 ARG TARGETARCH
-ARG PASEO_TUI_VERSION=v0.1.2
+ARG PASEO_TUI_VERSION=latest
 ARG PASEO_TUI_REPO=vadmbertr/paseo-tui
 RUN --mount=type=secret,id=gh_token \
     set -eu; \
@@ -96,35 +94,34 @@ RUN --mount=type=secret,id=gh_token \
         arm64) arch=arm64 ;; \
         *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
     esac; \
+    case "$PASEO_TUI_VERSION" in \
+        latest) release_path=latest ;; \
+        *) release_path="tags/$PASEO_TUI_VERSION" ;; \
+    esac; \
+    set --; \
+    asset_field=browser_download_url; \
+    if [ -n "$token" ]; then \
+        set -- -H "Authorization: Bearer $token"; \
+        asset_field=url; \
+    fi; \
+    release_json="$(curl -fsSL "$@" -H 'Accept: application/vnd.github+json' \
+        "https://api.github.com/repos/${PASEO_TUI_REPO}/releases/$release_path")"; \
+    release_tag="$(printf '%s\n' "$release_json" | jq -er '.tag_name')"; \
     tarball="paseo-tui-linux-${arch}.tar.gz"; \
     mkdir -p /tmp/paseo-tui; \
     cd /tmp/paseo-tui; \
-    if [ -n "$token" ]; then \
-        release_json="$(curl -fsSL \
-            -H "Authorization: Bearer $token" \
-            -H 'Accept: application/vnd.github+json' \
-            "https://api.github.com/repos/${PASEO_TUI_REPO}/releases/tags/${PASEO_TUI_VERSION}")"; \
-        tarball_url="$(printf '%s\n' "$release_json" | jq -r --arg n "$tarball" '.assets[] | select(.name == $n) | .url')"; \
-        sums_url="$(printf '%s\n' "$release_json" | jq -r '.assets[] | select(.name == "checksums.txt") | .url')"; \
-        test -n "$tarball_url" && test -n "$sums_url"; \
-        curl -fsSL -H "Authorization: Bearer $token" -H 'Accept: application/octet-stream' -o "$tarball" "$tarball_url"; \
-        curl -fsSL -H "Authorization: Bearer $token" -H 'Accept: application/octet-stream' -o checksums.txt "$sums_url"; \
-    else \
-        base_url="https://github.com/${PASEO_TUI_REPO}/releases/download/${PASEO_TUI_VERSION}"; \
-        if ! curl -fsSL -o "$tarball" "$base_url/$tarball" \
-            || ! curl -fsSL -o checksums.txt "$base_url/checksums.txt"; then \
-            printf 'Failed to download %s@%s without authentication; set GH_TOKEN in secrets.env or the environment if the repository is private.\n' \
-                "$PASEO_TUI_REPO" "$PASEO_TUI_VERSION" >&2; \
-            exit 1; \
-        fi; \
-    fi; \
+    for asset in "$tarball" checksums.txt; do \
+        url="$(printf '%s\n' "$release_json" | jq -er --arg name "$asset" --arg field "$asset_field" \
+            '.assets[] | select(.name == $name) | .[$field]')"; \
+        curl -fsSL "$@" -H 'Accept: application/octet-stream' -o "$asset" "$url"; \
+    done; \
     grep "  ${tarball}$" checksums.txt | sha256sum -c -; \
     tar -xzf "$tarball"; \
     install -m 0755 paseo-tui /usr/local/bin/paseo-tui; \
     docs=/usr/local/share/doc/paseo-tui; \
     mkdir -p "$docs"; \
-    printf 'installed from github.com/%s@%s\n' "$PASEO_TUI_REPO" "$PASEO_TUI_VERSION" > "$docs/BUILD"; \
-    test "$(paseo-tui --version)" = "paseo-tui ${PASEO_TUI_VERSION#v}"; \
+    printf 'installed from github.com/%s@%s\n' "$PASEO_TUI_REPO" "$release_tag" > "$docs/BUILD"; \
+    test "$(paseo-tui --version)" = "paseo-tui ${release_tag#v}"; \
     cd /; \
     rm -rf /tmp/paseo-tui
 
