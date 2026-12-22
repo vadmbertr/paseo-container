@@ -12,6 +12,8 @@ Follow the shared Paseo complexity rubric: judge uncertainty, blast radius, and 
 
 Use `paseo-role ROLE --mode build` for authorized implementation: `fixer-scoped` for bounded changes with a focused check, `fixer` for substantial implementation, or `designer` for UI implementation. Use the route table for available roles and council seats. Pass the task on stdin, with scope, constraints, expected output, and how to verify it. Let Paseo select the model and own the child; do not use harness-native subagents.
 
+For council work in a Full Access session, launch the `council` chair or individual `council/<preset>/<seat>` roles with `--mode build` and ask them to review without editing. This permits edits at the tool level so council members can run without approval prompts. Use `--mode plan` when the user requires read-only enforcement or approvals, or when the session lacks Full Access.
+
 Dispatch independent work in parallel only when write scopes do not overlap. Use the returned Paseo child IDs to supervise work and follow up in the same child when needed. Inspect results and reconcile changes before reporting what was verified. If launch status is uncertain, inspect Paseo rather than submitting the same task again.
 
 ## Reporting to humans
