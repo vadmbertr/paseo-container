@@ -1,8 +1,45 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Native fallback replicating ghcr.io/getpaseo/paseo:0.17.4's paseo-docker-entrypoint
+# when running outside a container without /usr/local/bin/paseo-docker-entrypoint.
+run_entrypoint() {
+    if command -v paseo-docker-entrypoint >/dev/null 2>&1; then
+        exec paseo-docker-entrypoint "$@"
+    fi
+    : "${HOME:?HOME must be set}"
+    : "${PASEO_HOME:=${HOME}/.paseo}"
+    : "${PASEO_LISTEN:=127.0.0.1:6767}"
+    : "${PASEO_WEB_UI_ENABLED:=false}"
+    : "${PASEO_LOG_LEVEL:=info}"
+    : "${PASEO_LOG_FORMAT:=json}"
+    : "${CLAUDE_CONFIG_DIR:=${HOME}/.claude}"
+    : "${CODEX_HOME:=${HOME}/.codex}"
+    : "${XDG_CONFIG_HOME:=${HOME}/.config}"
+    : "${XDG_DATA_HOME:=${HOME}/.local/share}"
+    : "${XDG_STATE_HOME:=${HOME}/.local/state}"
+    : "${XDG_CACHE_HOME:=${HOME}/.cache}"
+    export HOME PASEO_HOME PASEO_LISTEN PASEO_WEB_UI_ENABLED PASEO_LOG_LEVEL \
+        PASEO_LOG_FORMAT CLAUDE_CONFIG_DIR CODEX_HOME XDG_CONFIG_HOME \
+        XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME
+    mkdir -p "$HOME" "$PASEO_HOME" "$CLAUDE_CONFIG_DIR" "$CODEX_HOME" \
+        "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME"
+    if (($#)); then
+        exec "$@"
+    fi
+    local entry_file="${PASEO_SERVER_ENTRY:-/etc/paseo-server-entry}"
+    if [[ ! -f "$entry_file" ]]; then
+        echo "[paseo] FATAL: $entry_file is missing." >&2
+        exit 1
+    fi
+    local entry
+    entry="$(cat "$entry_file")"
+    echo "[paseo] starting daemon on ${PASEO_LISTEN} with web UI ${PASEO_WEB_UI_ENABLED}"
+    exec node "$entry"
+}
+
 if (($#)); then
-    exec paseo-docker-entrypoint "$@"
+    run_entrypoint "$@"
 fi
 
 as_paseo=()
@@ -23,11 +60,14 @@ if ((EUID == 0)); then
     done
 fi
 
-paseo-docker-entrypoint bash /opt/paseo-box-config/sync
+(run_entrypoint bash "${PASEO_BOX_CONFIG_DIR:-/opt/paseo-box-config}/sync")
 
-XERJ_DATA="${XDG_DATA_HOME:-${HOME}/.local/share}/xerj"
+XERJ_DATA="${PC_XERJ_DIR:-${XDG_DATA_HOME:-${HOME}/.local/share}/xerj}"
 [[ ! -L "$XERJ_DATA" ]] || { echo "XERJ data directory is a symlink" >&2; exit 1; }
 mkdir -p "$XERJ_DATA"
+if [[ -n "${PC_XERJ_DIR:-}" ]]; then
+    chmod 700 "$XERJ_DATA"
+fi
 # Migrate a volume from the old root-run XERJ, without touching other mounts.
 if ((EUID == 0)) && [[ "$(stat -c %u "$XERJ_DATA")" == 0 ]]; then
     find "$XERJ_DATA" -xdev -mindepth 1 \
@@ -145,7 +185,7 @@ XERJ_URL_FILE="$XERJ_DATA/xerj.url"
 "${as_paseo[@]}" bash -c 'umask 077; tmp="$1.tmp.$$"; printf "%s\n" "$2" >"$tmp" && mv -f "$tmp" "$1"' _ "$XERJ_URL_FILE" "$XERJ_URL"
 
 if [[ "${PC_XERJ_INDEX:-0}" == 1 ]]; then
-    "${as_paseo[@]}" xerj autoindex /workspace --prefix "${PC_XERJ_PREFIX:-ax}" &
+    "${as_paseo[@]}" xerj autoindex "${PC_WORKSPACE:-/workspace}" --prefix "${PC_XERJ_PREFIX:-ax}" &
     INDEX_PID=$!
     if wait "$INDEX_PID"; then status=0; else status=$?; fi
     unset INDEX_PID
@@ -166,7 +206,7 @@ if [[ "${PASEO_LISTEN:-}" == *:auto ]]; then
     export PASEO_LISTEN="${paseo_host}:${paseo_port}"
 fi
 
-paseo-docker-entrypoint &
+run_entrypoint &
 PASEO_PID=$!
 if wait -n -p exited "$PASEO_PID" "$XERJ_PID"; then status=0; else status=$?; fi
 if [[ "${exited:-}" == "$XERJ_PID" ]]; then

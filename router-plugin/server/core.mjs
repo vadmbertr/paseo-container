@@ -1,8 +1,9 @@
 import { readFile } from 'node:fs/promises';
-import { dirname, isAbsolute, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 
-export const DEFAULT_ROUTES_PATH = '/opt/paseo-box-config/paseo/routes.json';
-export const DEFAULT_CONFIG_DIR = '/opt/paseo-box-config/paseo';
+const CONFIG_ROOT = process.env.PASEO_BOX_CONFIG_DIR?.trim() || '/opt/paseo-box-config';
+export const DEFAULT_CONFIG_DIR = join(CONFIG_ROOT, 'paseo');
+export const DEFAULT_ROUTES_PATH = join(DEFAULT_CONFIG_DIR, 'routes.json');
 export const PARENT_LABEL = 'paseo.parent-agent-id';
 export const ROUTER_FRONT_LABEL = 'paseo.router-front-agent-id';
 export const ROUTER_ROLE_LABEL = 'paseo.router-role';
@@ -191,9 +192,10 @@ export function composeTaskPrompt({
 }) {
   const parts = [];
   if (selector === 'orchestrator') {
+    const defaultOrch = join(DEFAULT_CONFIG_DIR, 'orchestrator.md');
     const fileRef = rolePromptPath && rolePromptPath.endsWith('/roles/orchestrator.md')
-      ? '/opt/paseo-box-config/paseo/orchestrator.md'
-      : (rolePromptPath ?? '/opt/paseo-box-config/paseo/orchestrator.md');
+      ? defaultOrch
+      : (rolePromptPath ?? defaultOrch);
     if (PROVIDERS_WITHOUT_SYSTEM_PROMPT.has(provider) && (rolePromptText || policyText)) {
       const blocks = [];
       if (rolePromptText) blocks.push(rolePromptText);

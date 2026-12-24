@@ -35,7 +35,7 @@ RUN git clone --depth 1 https://github.com/ohmyzsh/ohmyzsh.git /usr/local/share/
         >> /etc/zsh/zshrc
 
 # Harness CLIs. OpenCode pinned to 2.3.0 (matches the plugin interface).
-RUN npm install -g @opencode/cli@2.3.0 bun
+RUN npm install -g @opencode/cli@2.3.0 bun@1.5.0
 
 COPY --from=ghcr.io/astral-sh/uv:0.13.8 /uv /uvx /usr/local/bin/
 

@@ -62,6 +62,52 @@ automatically with `--nv` when `/proc/driver/nvidia/gpus` is present (set
 `PC_GPU=0` to disable, or `PC_GPU=1` to force). Do not run two active daemons
 at the same time against the same shared `home/` from different nodes.
 
+### Native (without a container, e.g. HPC frontends with Nix)
+
+On Linux hosts where neither Docker nor Apptainer can run (for example a
+workflow frontend with `unprivileged_userns_clone=0` and no setuid starter),
+opt into native user-space mode explicitly with `PC_RUNTIME=native`:
+
+```bash
+export PC_RUNTIME=native
+export PC_NATIVE_PREFIX="/scratch/$USER/paseo-native"
+export PC_HOME="/scratch/$USER/paseo-home"
+export PC_XERJ_DIR="/scratch/$USER/paseo-xerj"
+export PC_RUNTIME_DIR="/scratch/$USER/paseo-run"
+export TMPDIR="/scratch/$USER/tmp"
+mkdir -p "$TMPDIR" && chmod 700 "$TMPDIR"
+
+./build.sh sync
+./pc init
+./pc
+```
+
+`build.sh sync` uses Nix (if `/applis/site/nix.sh` or `nix` is available) to
+install only the missing host tools (`nodejs_22`, `gh`, `ripgrep`, `zsh`) into
+a dedicated Nix profile from a pinned `nixpkgs` revision, then installs Paseo,
+OpenCode, Bun, `uv`, Mistral Vibe, XERJ, `paseo-ecologits`, and `paseo-tui`
+into `PC_NATIVE_PREFIX` (default `./native`). It never edits `~/.bashrc` or
+`~/.profile`.
+
+Important native-mode trade-offs:
+
+- **No container boundary:** Agents run directly as your host user with normal
+  host filesystem access; `:ro` flags in `dirs.txt` are not enforced, and there
+  are no cgroup/memory or PID-namespace limits. Use native mode only on
+  single-user-trust hosts, keep `PASEO_PASSWORD` set, and never bind `0.0.0.0`.
+- **Local storage and logout persistence:** On frontends where `systemd-logind`
+  has `Linger=no`, `/run/user/$UID` is removed on SSH logout—keep
+  `PC_RUNTIME_DIR`, `PC_HOME`, `PC_XERJ_DIR`, `PC_NATIVE_PREFIX`, and `TMPDIR`
+  on persistent local scratch (such as `/scratch/$USER/...`, mode `0700`) so
+  daemon PID/logs, SQLite state, and sockets stay off NFS and survive logout.
+  Because `/scratch` is unbacked, keep project code and data on persistent
+  storage (`/summer`, `/bettik`) and back up credentials if needed.
+- **Isolated `HOME`:** Native mode sets `HOME="$PC_HOME"` so host dotfiles stay
+  untouched. This also hides host `~/.ssh`, so Git over HTTPS uses `GH_TOKEN`
+  from `secrets.env`. Native `zsh` does not include the container's
+  `/etc/zsh/zshrc` Oh My Zsh setup. Keep each `PC_HOME` dedicated to one
+  runtime (do not alternate container and native against the same `PC_HOME`).
+
 ### Sign in and open a project
 
 While the container is running, use `./pc login vibe` to set up Mistral Vibe or

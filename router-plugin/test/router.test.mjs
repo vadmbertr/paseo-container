@@ -1198,3 +1198,50 @@ test('shared router supports Codex and Antigravity quota pools, credentials, and
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('core.mjs and daemon-client.mjs honor PASEO_BOX_CONFIG_DIR and PASEO_SERVER_ENTRY', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const coreUrl = new URL('../server/core.mjs', import.meta.url).href;
+  const out = execFileSync(
+    process.execPath,
+    ['--input-type=module', '-e', `
+      import { DEFAULT_CONFIG_DIR, DEFAULT_ROUTES_PATH, composeTaskPrompt } from ${JSON.stringify(coreUrl)};
+      console.log(JSON.stringify({
+        dir: DEFAULT_CONFIG_DIR,
+        routes: DEFAULT_ROUTES_PATH,
+        legacyOrch: composeTaskPrompt({
+          selector: 'orchestrator',
+          access: 'full-access',
+          provider: 'opencode',
+          prompt: 'hi',
+          rolePromptPath: '/custom/prefix/paseo/roles/orchestrator.md',
+        }),
+        missingOrch: composeTaskPrompt({
+          selector: 'orchestrator',
+          access: 'plan',
+          provider: 'opencode',
+          prompt: 'hi',
+        }),
+      }));
+    `],
+    { env: { ...process.env, PASEO_BOX_CONFIG_DIR: '/custom/prefix/opt/paseo-box-config' }, encoding: 'utf8' },
+  );
+  const parsed = JSON.parse(out);
+  assert.equal(parsed.dir, '/custom/prefix/opt/paseo-box-config/paseo');
+  assert.equal(parsed.routes, '/custom/prefix/opt/paseo-box-config/paseo/routes.json');
+  assert.match(parsed.legacyOrch, /^Read \/custom\/prefix\/opt\/paseo-box-config\/paseo\/orchestrator\.md and follow it for this session\./);
+  assert.match(parsed.missingOrch, /^Read \/custom\/prefix\/opt\/paseo-box-config\/paseo\/orchestrator\.md and follow it for this session, subject to the current permission mode\./);
+
+  const dir = await mkdtemp(join(tmpdir(), 'paseo-dc-env-'));
+  try {
+    const missingEntry = join(dir, 'nonexistent-entry');
+    const dcUrl = new URL('../server/daemon-client.mjs', import.meta.url).href;
+    const { connectLocalPaseoClient } = await import(dcUrl);
+    await assert.rejects(
+      () => connectLocalPaseoClient({ env: { PASEO_SERVER_ENTRY: missingEntry }, timeoutMs: 500 }),
+      /Could not connect to the local Paseo daemon/,
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

@@ -3,16 +3,42 @@ set -euo pipefail
 umask 077
 
 src="$(cd "$(dirname "$0")" && pwd)"
+cfg_dir="${PASEO_BOX_CONFIG_DIR:-/opt/paseo-box-config}"
+router_plugin_path="${PASEO_BOX_ROUTER_DIR:-/opt/paseo-box-router}"
+ecologits_dir="${PASEO_ECOLOGITS_DIR:-/opt/paseo-ecologits}"
+pc_xerj_bin="${PASEO_BOX_PC_XERJ:-/usr/local/bin/pc-xerj}"
+paseo_bundled_skills="${PASEO_BUNDLED_SKILLS_DIR:-/usr/local/lib/node_modules/@getpaseo/server/dist/server/skills}"
+box_shell="${PASEO_BOX_SHELL:-/bin/zsh}"
 oc="$XDG_CONFIG_HOME/opencode"
 vibe="${VIBE_HOME:-$HOME/.vibe}"
 mkdir -p "$oc/agents" "$oc/skills" "$vibe" "$HOME/.agents/skills" "$PASEO_HOME"
 
-# Seed harness defaults without replacing existing user files.
-if [[ ! -e "$oc/opencode.json" && ! -e "$oc/opencode.jsonc" ]]; then
-    cp "$src/opencode/opencode.jsonc" "$oc/"
-fi
-# The Orchestrator agent is box-managed: refresh it unless the user edited it.
-if [[ ! -L "$oc/agents/orchestrator.md" ]] && cmp -s "$oc/agents/orchestrator.md" <(cat <<'EOF'
+write_rewritten_file() {
+    local from="$1" to="$2" content
+    if [[ "$cfg_dir" == "/opt/paseo-box-config" && "$pc_xerj_bin" == "/usr/local/bin/pc-xerj" && "$box_shell" == "/bin/zsh" ]]; then
+        cp "$from" "$to"
+        return 0
+    fi
+    content="$(cat "$from"; printf x)"
+    content="${content%x}"
+    content="${content//\/opt\/paseo-box-config/$cfg_dir}"
+    content="${content//\/usr\/local\/bin\/pc-xerj/$pc_xerj_bin}"
+    content="${content//\/bin\/zsh/$box_shell}"
+    printf '%s' "$content" >"$to"
+}
+
+seed_text_file() {
+    local from="$1" to="$2"
+    [[ -e "$to" ]] && return 0
+    write_rewritten_file "$from" "$to"
+}
+
+is_managed_orchestrator_stub() {
+    local file="$1" normalized
+    [[ -f "$file" && ! -L "$file" ]] || return 1
+    normalized="$(sed -E 's#`[^`]+/paseo/orchestrator\.md`#`/opt/paseo-box-config/paseo/orchestrator.md`#g' "$file")"
+    cmp -s <(printf '%s\n' "$normalized") "$src/opencode/agents/orchestrator.md" && return 0
+    cmp -s <(printf '%s\n' "$normalized") <(cat <<'EOF'
 ---
 description: Coordinates planning and implementation through Paseo.
 mode: primary
@@ -20,12 +46,23 @@ mode: primary
 
 Read `/opt/paseo-box-config/paseo/orchestrator.md` and follow its instructions for this session, subject to the current permission mode.
 EOF
-); then
-    cp "$src/opencode/agents/orchestrator.md" "$oc/agents/"
+    )
+}
+
+# Seed harness defaults without replacing existing user files.
+if [[ ! -e "$oc/opencode.json" && ! -e "$oc/opencode.jsonc" ]]; then
+    seed_text_file "$src/opencode/opencode.jsonc" "$oc/opencode.jsonc"
 fi
-cp -an "$src/opencode/agents/." "$oc/agents/"
-cp -an "$src/opencode/AGENTS.md" "$oc/"
-cp -an "$src/vibe/AGENTS.md" "$vibe/"
+# The Orchestrator agent is box-managed: refresh it unless the user edited it.
+if is_managed_orchestrator_stub "$oc/agents/orchestrator.md"; then
+    write_rewritten_file "$src/opencode/agents/orchestrator.md" "$oc/agents/orchestrator.md"
+fi
+for agent_file in "$src/opencode/agents/"*; do
+    [[ -f "$agent_file" ]] || continue
+    seed_text_file "$agent_file" "$oc/agents/$(basename "$agent_file")"
+done
+seed_text_file "$src/opencode/AGENTS.md" "$oc/AGENTS.md"
+seed_text_file "$src/vibe/AGENTS.md" "$vibe/AGENTS.md"
 
 toml_sections="^[[:space:]]*\\[|\"\"\"|'''"
 vibe_config="$vibe/config.toml"
@@ -34,8 +71,19 @@ if ! grep -Fxq '# managed by paseo-container' "$vibe_config" 2>/dev/null; then
         printf 'Merge Vibe defaults from %s into %s manually; existing config left unchanged\n' \
             "$src/vibe/config.toml" "$vibe_config" >&2
     else
-        { printf '\n'; cat "$src/vibe/config.toml"; } >>"$vibe_config"
+        tmp_vibe="$(mktemp "${vibe}/config.toml.seed.XXXXXX")"
+        write_rewritten_file "$src/vibe/config.toml" "$tmp_vibe"
+        { printf '\n'; cat "$tmp_vibe"; } >>"$vibe_config"
+        rm -f "$tmp_vibe"
     fi
+elif [[ "$pc_xerj_bin" != "/usr/local/bin/pc-xerj" && -f "$vibe_config" && ! -L "$vibe_config" ]] \
+    && grep -Fq 'command = "/usr/local/bin/pc-xerj"' "$vibe_config" 2>/dev/null; then
+    tmp_vibe="$(mktemp "${vibe}/config.toml.XXXXXX")"
+    vibe_content="$(cat "$vibe_config"; printf x)"
+    vibe_content="${vibe_content%x}"
+    vibe_content="${vibe_content//command = \"\/usr\/local\/bin\/pc-xerj\"/command = \"$pc_xerj_bin\"}"
+    printf '%s' "$vibe_content" >"$tmp_vibe"
+    mv -f "$tmp_vibe" "$vibe_config"
 fi
 
 old_emissions="${XDG_DATA_HOME:-$HOME/.local/share}/paseo-box/emissions"
@@ -73,7 +121,6 @@ for dest in "$oc/skills" "$HOME/.agents/skills"; do
 done
 # Paseo's daemon skill installer skips ~/.config/opencode/skills; mirror its bundled
 # orchestration skills into OpenCode when present.
-paseo_bundled_skills="/usr/local/lib/node_modules/@getpaseo/server/dist/server/skills"
 if [[ -d "$paseo_bundled_skills" ]]; then
     cp -an "$paseo_bundled_skills/." "$oc/skills/"
 fi
@@ -107,39 +154,73 @@ merge() {
 }
 
 # Drop legacy static Alan model entries so the dynamic alan-models plugin owns the catalog.
+# Also migrate default /bin/zsh shell when running with a custom PASEO_BOX_SHELL.
 # Skip files with JSONC comments that jq cannot parse cleanly.
 for oc_cfg in "$oc/opencode.jsonc" "$oc/opencode.json"; do
     if [[ -f "$oc_cfg" && ! -L "$oc_cfg" ]] && jq -e 'type == "object" and (.providers.alan.models | type == "object")' "$oc_cfg" >/dev/null 2>&1; then
         merge "$oc_cfg" 'del(.providers.alan.models)'
     fi
+    if [[ "$box_shell" != "/bin/zsh" && -f "$oc_cfg" && ! -L "$oc_cfg" ]] && jq -e 'type == "object" and .shell == "/bin/zsh"' "$oc_cfg" >/dev/null 2>&1; then
+        merge "$oc_cfg" '.shell = $shell' --arg shell "$box_shell"
+    fi
 done
 
-# Run optional overlay seeding and pre-merge migrations (inherits src, merge, etc.).
+# In native mode (no root-managed /etc/opencode/opencode.json), merge the box's
+# OpenCode plugins, policies, and XERJ MCP entry into the user OpenCode config.
+if [[ ( ! -f /etc/opencode/opencode.json || "${PC_RUNTIME:-}" == native ) && -f "$src/opencode-xerj.json" ]]; then
+    oc_target="$oc/opencode.jsonc"
+    [[ -e "$oc/opencode.json" ]] && oc_target="$oc/opencode.json"
+    if [[ -f "$oc_target" && ! -L "$oc_target" ]] && jq -e 'type == "object"' "$oc_target" >/dev/null 2>&1; then
+        tmp_xerj="$(mktemp "${oc}/opencode-xerj.XXXXXX")"
+        write_rewritten_file "$src/opencode-xerj.json" "$tmp_xerj"
+        merge "$oc_target" '
+            .plugins = (
+                ((.plugins // []) | map(select($cfgDir == "/opt/paseo-box-config" or . != "file:///opt/paseo-box-config/opencode/plugins/alan-models")))
+                + ($xerj[0].plugins // [])
+                | unique
+            ) |
+            .policies = (((.policies // []) + ($xerj[0].policies // [])) | unique) |
+            .mcp.servers.xerj = $xerj[0].mcp.servers.xerj
+        ' --arg cfgDir "$cfg_dir" --slurpfile xerj "$tmp_xerj"
+        rm -f "$tmp_xerj"
+    elif [[ -e "$oc_target" ]]; then
+        printf 'Skipping native OpenCode XERJ/policy merge for %s (not plain JSON)\n' "$oc_target" >&2
+    fi
+fi
+
+# Run optional overlay seeding and pre-merge migrations (inherits src, merge, seed_text_file, etc.).
 if [[ -f "$src/sync.local" ]]; then
     # shellcheck source=/dev/null
     source "$src/sync.local"
 fi
 
 merge "$PASEO_HOME/config.json" '
+    ($defaults[0]
+        | (if .plugins["paseo-ecologits"] then .plugins["paseo-ecologits"].path = $ecoDir else . end)
+        | (if .plugins["paseo-box-router"] then .plugins["paseo-box-router"].path = $routerDir else . end)
+    ) as $d |
     (.daemon.agentProfiles // [] | map(.id)) as $ids |
-    ($defaults[0].daemon.appendSystemPrompt | gsub("\n\n"; "\n")) as $routing |
+    ($d.daemon.appendSystemPrompt | gsub("/opt/paseo-box-config"; $cfgDir) | gsub("\n\n"; "\n")) as $routing |
     del(.plugins["paseo-box-ecologits"]) |
-    . * ($defaults[0] | del(.daemon.agentProfiles, .daemon.appendSystemPrompt, .agents)) |
-    "When the user asks for Orchestrator mode, read /opt/paseo-box-config/paseo/orchestrator.md and follow it for the session." as $orchestrator |
-    "When the user asks for Orchestrator mode, read /opt/paseo-box-config/paseo/orchestrator.md and follow it for the session, subject to the current permission mode." as $legacyOrchestrator |
+    . * ($d | del(.daemon.agentProfiles, .daemon.appendSystemPrompt, .agents)) |
+    ("When the user asks for Orchestrator mode, read " + $cfgDir + "/paseo/orchestrator.md and follow it for the session.") as $orchestrator |
     "Use the GitHub account belonging to the user for every GitHub CLI interaction. Before using gh for GitHub work, run gh api --hostname github.com user --jq .login in the same environment and verify the result matches GH_EXPECTED_LOGIN or a login explicitly identified by the user. If authentication fails, the login is unknown, or the result differs, stop GitHub work and report what needs to be corrected. Use that verified identity for any tool that invokes gh on your behalf." as $github |
     .daemon.appendSystemPrompt |= ((. // "") | split("\n\n") |
-        map(select(. != "" and . != $routing and . != $orchestrator and . != $legacyOrchestrator and . != $github)) |
+        map(select(
+            . != "" and . != $routing and . != $orchestrator and . != $github
+            and (test("^When the user asks for Orchestrator mode, read .*/paseo/orchestrator\\.md and follow it for the session(, subject to the current permission mode)?\\.$") | not)
+            and (test("^Delegate only through Paseo, even when the child uses the same harness\\. For specialist delegation choose a role from .*/paseo/routes\\.json ") | not)
+        )) |
         [$routing, $orchestrator, $github] + . | join("\n\n")) |
-    .agents.resumeOnStartup //= $defaults[0].agents.resumeOnStartup |
-    reduce (($defaults[0].agents.providers // {}) | to_entries[]) as $provider (.;
+    .agents.resumeOnStartup //= $d.agents.resumeOnStartup |
+    reduce (($d.agents.providers // {}) | to_entries[]) as $provider (.;
         if (.agents.providers // {} | has($provider.key)) then .
         else .agents.providers[$provider.key] = $provider.value end) |
-    ($defaults[0].daemon.agentProfiles | INDEX(.id)) as $defaultProfiles |
+    ($d.daemon.agentProfiles | INDEX(.id)) as $defaultProfiles |
     .daemon.agentProfiles = (((.daemon.agentProfiles // []) | map(
         if (.id | startswith("pc-")) and ($defaultProfiles[.id] != null) and .modeId == null and ($defaultProfiles[.id].modeId != null) then
             .modeId = $defaultProfiles[.id].modeId
         else . end
     )) +
-        [$defaults[0].daemon.agentProfiles[] | select(.id as $id | $ids | index($id) | not)])
-' --slurpfile defaults "$src/paseo/defaults.json"
+        [$d.daemon.agentProfiles[] | select(.id as $id | $ids | index($id) | not)])
+' --arg cfgDir "$cfg_dir" --arg routerDir "$router_plugin_path" --arg ecoDir "$ecologits_dir" --slurpfile defaults "$src/paseo/defaults.json"

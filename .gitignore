@@ -1,5 +1,8 @@
 # Local runtime state
 /home/
+/home-native/
+/native/
+/.paseo/
 
 # Machine-specific configuration
 /dirs.txt

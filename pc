@@ -16,6 +16,8 @@ IMAGE="${PC_IMAGE:-$DEFAULT_LOCAL_IMAGE}"
 SIF="${PC_SIF:-$BOX/paseo-box.sif}"
 NAME="${PC_NAME:-$DEFAULT_NAME}"
 XERJ_VOLUME="${PC_XERJ_VOLUME:-$DEFAULT_XERJ_VOLUME}"
+NATIVE_PREFIX="${PC_NATIVE_PREFIX:-$BOX/native}"
+NATIVE_HOME="${PC_HOME:-$BOX/home-native}"
 RUNTIME=""
 
 has_login_harness() {
@@ -25,20 +27,25 @@ has_login_harness() {
     esac
 }
 
-APPTAINER_RUN_DIR="${PC_RUNTIME_DIR:-${XDG_RUNTIME_DIR:-/tmp}/paseo-box-$(id -u)-${NAME}}"
-APPTAINER_SOCK_DIR="$APPTAINER_RUN_DIR/sock"
-APPTAINER_PID_FILE="$APPTAINER_RUN_DIR/daemon.pid"
-APPTAINER_LOG_FILE="$APPTAINER_RUN_DIR/daemon.log"
+HOST_RUN_DIR="${PC_RUNTIME_DIR:-${XDG_RUNTIME_DIR:-/tmp}/paseo-box-$(id -u)-${NAME}}"
+APPTAINER_SOCK_DIR="$HOST_RUN_DIR/sock"
+HOST_PID_FILE="$HOST_RUN_DIR/daemon.pid"
+HOST_LOG_FILE="$HOST_RUN_DIR/daemon.log"
 
 case "${1:-}" in
     help|-h|--help) ;;
     ''|--theme|--opaque|tui|init|start|stop|restart|status|logs|shell|paseo|login|index)
-        if command -v docker >/dev/null 2>&1; then
+        if [[ -n "${PC_RUNTIME:-}" ]]; then
+            case "$PC_RUNTIME" in
+                docker|apptainer|native) RUNTIME="$PC_RUNTIME" ;;
+                *) echo "Unsupported PC_RUNTIME: $PC_RUNTIME (expected docker, apptainer, or native)" >&2; exit 1 ;;
+            esac
+        elif command -v docker >/dev/null 2>&1; then
             RUNTIME=docker
         elif command -v apptainer >/dev/null 2>&1; then
             RUNTIME=apptainer
         else
-            echo "Neither Docker nor Apptainer is available." >&2
+            echo "Neither Docker nor Apptainer is available (set PC_RUNTIME=native to run without a container)." >&2
             exit 1
         fi
         ;;
@@ -53,10 +60,10 @@ proc_start_ticks() {
     awk '{print $20}' <<<"$rest"
 }
 
-apptainer_daemon_pid() {
+host_daemon_pid() {
     local pid saved_ticks current_ticks
-    [[ -r "$APPTAINER_PID_FILE" ]] || return 1
-    read -r pid saved_ticks <"$APPTAINER_PID_FILE" || return 1
+    [[ -r "$HOST_PID_FILE" ]] || return 1
+    read -r pid saved_ticks <"$HOST_PID_FILE" || return 1
     [[ "$pid" =~ ^[0-9]+$ ]] || return 1
     kill -0 "$pid" 2>/dev/null || return 1
     if [[ -n "${saved_ticks:-}" ]]; then
@@ -69,7 +76,7 @@ apptainer_daemon_pid() {
 container_state() {
     if [[ "$RUNTIME" == docker ]]; then
         docker inspect -f '{{.State.Status}}' "$NAME" 2>/dev/null || true
-    elif apptainer_daemon_pid >/dev/null 2>&1; then
+    elif host_daemon_pid >/dev/null 2>&1; then
         echo running
     fi
 }
@@ -84,6 +91,13 @@ require_running() {
 require_sif() {
     if [[ ! -f "$SIF" ]]; then
         echo "Apptainer image '$SIF' not found; run: ./build.sh sync" >&2
+        exit 1
+    fi
+}
+
+require_native_prefix() {
+    if [[ ! -x "$NATIVE_PREFIX/bin/paseo-box-entry" ]]; then
+        echo "Native prefix '$NATIVE_PREFIX' is not installed; run: PC_RUNTIME=native ./build.sh sync" >&2
         exit 1
     fi
 }
@@ -116,10 +130,175 @@ collect_binds() {
 
 apptainer_prepare_dirs() {
     mkdir -p "$BOX/home" "$BOX/home/tmp" "$BOX/home/.paseo/terminal-worker/sock" \
-        "$APPTAINER_RUN_DIR" "$APPTAINER_SOCK_DIR"
-    chmod 700 "$BOX/home/tmp" "$APPTAINER_RUN_DIR" "$APPTAINER_SOCK_DIR"
+        "$HOST_RUN_DIR" "$APPTAINER_SOCK_DIR"
+    chmod 700 "$BOX/home/tmp" "$HOST_RUN_DIR" "$APPTAINER_SOCK_DIR"
     if [[ -n "${PC_XERJ_DIR:-}" ]]; then
         mkdir -p "$PC_XERJ_DIR" "$BOX/home/.local/share/xerj"
+    fi
+}
+
+native_prepare_dirs() {
+    mkdir -p "$NATIVE_HOME" "$NATIVE_HOME/.paseo" "$HOST_RUN_DIR"
+    chmod 700 "$NATIVE_HOME" "$HOST_RUN_DIR"
+    if [[ -n "${PC_XERJ_DIR:-}" ]]; then
+        mkdir -p "$PC_XERJ_DIR"
+        chmod 700 "$PC_XERJ_DIR"
+    fi
+}
+
+native_workspace() {
+    if [[ -n "${PC_CWD:-}" && -d "$PC_CWD" ]]; then
+        printf '%s\n' "$PC_CWD"
+        return 0
+    fi
+    if [[ -n "${PC_WORKSPACE:-}" && -d "$PC_WORKSPACE" ]]; then
+        printf '%s\n' "$PC_WORKSPACE"
+        return 0
+    fi
+    local dirs_file="${PC_DIRS:-$BOX/dirs.txt}" line host_path rest container_path
+    if [[ -f "$dirs_file" ]]; then
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            line="${line%$'\r'}"
+            [[ "$line" =~ ^[[:space:]]*$ || "$line" =~ ^[[:space:]]*# ]] && continue
+            host_path="${line%%:*}"
+            rest="${line#*:}"
+            container_path="${rest%%:*}"
+            if [[ "$container_path" == "/workspace" && -d "$host_path" ]]; then
+                printf '%s\n' "$host_path"
+                return 0
+            fi
+        done <"$dirs_file"
+    fi
+    printf '%s\n' "$BOX"
+}
+
+native_path() {
+    local nix_bin=""
+    if [[ -r "$NATIVE_PREFIX/etc/nix-bin" ]]; then
+        nix_bin="$(<"$NATIVE_PREFIX/etc/nix-bin")"
+        [[ -d "$nix_bin" ]] || nix_bin=""
+    fi
+    printf '%s\n' "$NATIVE_PREFIX/bin:${nix_bin:+$nix_bin:}/usr/local/bin:/usr/bin:/bin"
+}
+
+native_shell() {
+    local npath="$1" found=""
+    if [[ -n "${PASEO_BOX_SHELL:-}" ]]; then
+        printf '%s\n' "$PASEO_BOX_SHELL"
+        return 0
+    fi
+    found="$(PATH="$npath" command -v zsh 2>/dev/null || true)"
+    if [[ -n "$found" && -x "$found" ]]; then
+        printf '%s\n' "$found"
+    else
+        printf '%s\n' "/bin/bash"
+    fi
+}
+
+# Build the clean native environment in the current shell/subshell so secrets.env
+# values are exported directly and never appear on any process argv.
+native_apply_env() {
+    local ws_dir="$1"
+    local npath shell_bin
+    npath="$(native_path)"
+    shell_bin="$(native_shell "$npath")"
+
+    local saved_password="${PASEO_PASSWORD:-}"
+    local has_tui_shell=0 saved_tui_shell=""
+    if [[ -n "${PASEO_TUI_TERMINAL_SHELL+x}" ]]; then
+        has_tui_shell=1
+        saved_tui_shell="$PASEO_TUI_TERMINAL_SHELL"
+    fi
+    local saved_xerj_dir="${PC_XERJ_DIR:-}"
+    local saved_tmpdir="${TMPDIR:-}"
+    local saved_term="${TERM:-xterm-256color}"
+    local var
+
+    while IFS= read -r var; do
+        case "$var" in
+            TERM|LANG|LC_*|TZ|USER|LOGNAME|SSH_AUTH_SOCK|HTTP_PROXY|HTTPS_PROXY|NO_PROXY|http_proxy|https_proxy|no_proxy|TMPDIR|BASH_*|EUID|UID|PPID|PWD|SHLVL|_)
+                ;;
+            *)
+                unset "$var" 2>/dev/null || true
+                ;;
+        esac
+    done < <(compgen -e)
+
+    if [[ -f "$BOX/secrets.env" ]]; then
+        local line key val
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            line="${line%$'\r'}"
+            [[ "$line" =~ ^[[:space:]]*$ || "$line" =~ ^[[:space:]]*# ]] && continue
+            [[ "$line" == *=* ]] || continue
+            key="${line%%=*}"
+            val="${line#*=}"
+            [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+            export "$key=$val"
+        done <"$BOX/secrets.env"
+    fi
+
+    if [[ -n "$saved_password" ]]; then
+        export PASEO_PASSWORD="$saved_password"
+    fi
+    if ((has_tui_shell)); then
+        export PASEO_TUI_TERMINAL_SHELL="$saved_tui_shell"
+    else
+        export PASEO_TUI_TERMINAL_SHELL="$shell_bin"
+    fi
+    if [[ -n "$saved_xerj_dir" ]]; then
+        export PC_XERJ_DIR="$saved_xerj_dir"
+    fi
+    if [[ -n "$saved_tmpdir" ]]; then
+        export TMPDIR="$saved_tmpdir"
+    fi
+
+    export HOME="$NATIVE_HOME"
+    export PASEO_HOME="$NATIVE_HOME/.paseo"
+    export XDG_CONFIG_HOME="$NATIVE_HOME/.config"
+    export XDG_DATA_HOME="$NATIVE_HOME/.local/share"
+    export XDG_STATE_HOME="$NATIVE_HOME/.local/state"
+    export XDG_CACHE_HOME="$NATIVE_HOME/.cache"
+    export CLAUDE_CONFIG_DIR="$NATIVE_HOME/.claude"
+    export PC_RUNTIME="native"
+    export PASEO_BOX_PREFIX="$NATIVE_PREFIX"
+    export PASEO_BOX_CONFIG_DIR="$NATIVE_PREFIX/opt/paseo-box-config"
+    export PASEO_BOX_ROUTER_DIR="$NATIVE_PREFIX/opt/paseo-box/router-plugin"
+    export PASEO_ECOLOGITS_DIR="$NATIVE_PREFIX/opt/paseo-ecologits"
+    export PASEO_BOX_PC_XERJ="$NATIVE_PREFIX/bin/pc-xerj"
+    export PASEO_SERVER_ENTRY="$NATIVE_PREFIX/etc/paseo-server-entry"
+    export PASEO_BUNDLED_SKILLS_DIR="$NATIVE_PREFIX/lib/node_modules/@getpaseo/server/dist/server/skills"
+    export PASEO_BOX_SHELL="$shell_bin"
+    export SHELL="$shell_bin"
+    export PC_WORKSPACE="$ws_dir"
+    export TERM="$saved_term"
+    export PATH="$npath"
+    if has_login_harness codex; then
+        export CODEX_HOME="$NATIVE_HOME/.codex"
+    fi
+}
+
+native_run() {
+    local mode="$1" pwd_dir="$2"
+    shift 2
+    native_prepare_dirs
+    local ws_dir
+    ws_dir="$(native_workspace)"
+    if [[ "$mode" == exec ]]; then
+        native_apply_env "$ws_dir"
+        if [[ "${1:-}" == "$NATIVE_PREFIX/bin/paseo-box-tui" ]]; then
+            export PASEO_LISTEN="127.0.0.1:auto"
+        fi
+        cd "$pwd_dir"
+        exec "$NATIVE_PREFIX/bin/paseo-box-entry" "$@"
+    else
+        (
+            native_apply_env "$ws_dir"
+            if [[ "${1:-}" == "$NATIVE_PREFIX/bin/paseo-box-tui" ]]; then
+                export PASEO_LISTEN="127.0.0.1:auto"
+            fi
+            cd "$pwd_dir"
+            exec "$NATIVE_PREFIX/bin/paseo-box-entry" "$@"
+        )
     fi
 }
 
@@ -194,15 +373,18 @@ apptainer_run() {
 
 # One-time host setup per machine: on Docker, the paseo daemon runs as uid 1000,
 # so persistent home/ must be owned by 1000:1000 and the XERJ named volume is
-# pre-created. On Apptainer, containers run as the host user directly.
+# pre-created. On Apptainer and native modes, processes run as the host user.
 init() {
-    mkdir -p "$BOX/home"
     if [[ "$RUNTIME" == docker ]]; then
+        mkdir -p "$BOX/home"
         docker run --rm --user 0 --entrypoint chown \
             -v "$BOX/home:/home/paseo" \
             "$IMAGE" 1000:1000 /home/paseo
         docker volume create "$XERJ_VOLUME" >/dev/null
+    elif [[ "$RUNTIME" == native ]]; then
+        native_prepare_dirs
     else
+        mkdir -p "$BOX/home"
         apptainer_prepare_dirs
     fi
     echo "Initialized. Create dirs.txt and secrets.env from the examples, then: ./pc"
@@ -259,7 +441,11 @@ start() {
         return
     fi
 
-    require_sif
+    if [[ "$RUNTIME" == native ]]; then
+        require_native_prefix
+    else
+        require_sif
+    fi
     require_paseo_password
     local paseo_port="${PC_PASEO_PORT:-auto}"
     if [[ "$paseo_port" != auto ]] && ! { [[ "$paseo_port" =~ ^[0-9]+$ ]] && ((paseo_port >= 1024 && paseo_port <= 65535)); }; then
@@ -271,6 +457,32 @@ start() {
         echo "Invalid PC_XERJ_PORT: $xerj_port (expected 'auto' or 1024..65533)" >&2
         exit 1
     fi
+
+    if [[ "$RUNTIME" == native ]]; then
+        native_prepare_dirs
+        local ws_dir xerj_index="${PC_XERJ_INDEX:-0}" xerj_prefix="${PC_XERJ_PREFIX:-ax}"
+        ws_dir="$(native_workspace)"
+        (
+            umask 077
+            native_apply_env "$ws_dir"
+            export PASEO_LISTEN="127.0.0.1:${paseo_port}"
+            export PASEO_WEB_UI_ENABLED="false"
+            export PC_XERJ_PORT="$xerj_port"
+            export PC_XERJ_INDEX="$xerj_index"
+            export PC_XERJ_PREFIX="$xerj_prefix"
+            cd "$ws_dir"
+            if command -v setsid >/dev/null 2>&1; then
+                setsid "$NATIVE_PREFIX/bin/paseo-box-entry" >>"$HOST_LOG_FILE" 2>&1 </dev/null &
+            else
+                nohup "$NATIVE_PREFIX/bin/paseo-box-entry" >>"$HOST_LOG_FILE" 2>&1 </dev/null &
+            fi
+            pid=$!
+            ticks="$(proc_start_ticks "$pid" 2>/dev/null || true)"
+            printf '%s %s\n' "$pid" "$ticks" >"$HOST_PID_FILE"
+        )
+        return
+    fi
+
     apptainer_prepare_dirs
     apptainer_build_args
 
@@ -292,21 +504,21 @@ start() {
             /usr/local/bin/paseo-box-entry
         )
         if command -v setsid >/dev/null 2>&1; then
-            setsid "${launch_cmd[@]}" >>"$APPTAINER_LOG_FILE" 2>&1 </dev/null &
+            setsid "${launch_cmd[@]}" >>"$HOST_LOG_FILE" 2>&1 </dev/null &
         else
-            nohup "${launch_cmd[@]}" >>"$APPTAINER_LOG_FILE" 2>&1 </dev/null &
+            nohup "${launch_cmd[@]}" >>"$HOST_LOG_FILE" 2>&1 </dev/null &
         fi
         pid=$!
         ticks="$(proc_start_ticks "$pid" 2>/dev/null || true)"
-        printf '%s %s\n' "$pid" "$ticks" >"$APPTAINER_PID_FILE"
+        printf '%s %s\n' "$pid" "$ticks" >"$HOST_PID_FILE"
     )
 }
 
-stop_apptainer() {
+stop_host_daemon() {
     local pid i
-    pid="$(apptainer_daemon_pid || true)"
+    pid="$(host_daemon_pid || true)"
     if [[ -z "$pid" ]]; then
-        rm -f "$APPTAINER_PID_FILE"
+        rm -f "$HOST_PID_FILE"
         echo "Container '$NAME' is not running" >&2
         return 1
     fi
@@ -320,13 +532,15 @@ stop_apptainer() {
         kill -KILL -- "-$pid" 2>/dev/null || true
         kill -KILL "$pid" 2>/dev/null || true
     fi
-    rm -f "$APPTAINER_PID_FILE"
+    rm -f "$HOST_PID_FILE"
 }
 
 refresh_providers() {
     local mode="$1" provider="${2:-}"
     local script='
-import { connectLocalPaseoClient } from "/opt/paseo-box/router-plugin/server/daemon-client.mjs";
+import { pathToFileURL } from "node:url";
+const routerDir = process.env.PASEO_BOX_ROUTER_DIR || "/opt/paseo-box/router-plugin";
+const { connectLocalPaseoClient } = await import(pathToFileURL(`${routerDir}/server/daemon-client.mjs`).href);
 const provider = process.argv[1];
 const { client } = await connectLocalPaseoClient();
 try {
@@ -344,6 +558,16 @@ try {
             docker exec --user paseo "$NAME" "${cmd[@]}" >/dev/null 2>&1 \
                 || printf 'Warning: could not refresh Paseo models for %s\n' "${provider:-all providers}" >&2
         fi
+    elif [[ "$RUNTIME" == native ]]; then
+        require_native_prefix
+        local ws_dir
+        ws_dir="$(native_workspace)"
+        if [[ "$mode" == bg ]]; then
+            native_run call "$ws_dir" "${cmd[@]}" >/dev/null 2>&1 </dev/null &
+        else
+            native_run call "$ws_dir" "${cmd[@]}" >/dev/null 2>&1 \
+                || printf 'Warning: could not refresh Paseo models for %s\n' "${provider:-all providers}" >&2
+        fi
     else
         require_sif
         if [[ "$mode" == bg ]]; then
@@ -359,7 +583,9 @@ wait_for_providers() {
     # The first prompt after a daemon cold start can outrun provider discovery;
     # watch the snapshot until nothing is loading (read-only, bounded).
     local script='
-import { connectLocalPaseoClient } from "/opt/paseo-box/router-plugin/server/daemon-client.mjs";
+import { pathToFileURL } from "node:url";
+const routerDir = process.env.PASEO_BOX_ROUTER_DIR || "/opt/paseo-box/router-plugin";
+const { connectLocalPaseoClient } = await import(pathToFileURL(`${routerDir}/server/daemon-client.mjs`).href);
 let client;
 try {
   ({ client } = await connectLocalPaseoClient());
@@ -396,6 +622,11 @@ if (warning) process.stderr.write(`${warning}\n`);
     local cmd=(node --input-type=module -e "$script")
     if [[ "$RUNTIME" == docker ]]; then
         docker exec --user paseo "$NAME" "${cmd[@]}" >/dev/null || true
+    elif [[ "$RUNTIME" == native ]]; then
+        require_native_prefix
+        local ws_dir
+        ws_dir="$(native_workspace)"
+        native_run call "$ws_dir" "${cmd[@]}" >/dev/null </dev/null || true
     else
         require_sif
         apptainer_run call /workspace "${cmd[@]}" >/dev/null </dev/null || true
@@ -450,10 +681,40 @@ tui() {
         exit 1
     fi
 
+    if [[ "$RUNTIME" == native ]]; then
+        require_native_prefix
+        local native_launch="$NATIVE_PREFIX/bin/paseo-box-tui"
+        local ws_dir i
+        ws_dir="$(native_workspace)"
+        for ((i=0; i<120; i++)); do
+            if ! host_daemon_pid >/dev/null 2>&1; then
+                echo "Paseo exited during startup; check ./pc logs" >&2
+                exit 1
+            fi
+            if [[ -s "$NATIVE_HOME/.paseo/paseo.pid" ]] &&
+                native_run call "$ws_dir" paseo --home "$NATIVE_HOME/.paseo" ls --quiet >/dev/null 2>&1; then
+                if [[ ! -x "$native_launch" ]]; then
+                    printf 'Native prefix %s is missing %s. Re-sync and restart:\n' "$NATIVE_PREFIX" "$native_launch" >&2
+                    printf '  PC_RUNTIME=native ./build.sh sync && ./pc restart && ./pc\n' >&2
+                    exit 1
+                fi
+                if ((was_running)); then
+                    refresh_providers bg
+                else
+                    wait_for_providers
+                fi
+                native_run exec "$ws_dir" "$native_launch" "$@"
+            fi
+            sleep 1
+        done
+        echo "Paseo did not become ready; check ./pc logs" >&2
+        exit 1
+    fi
+
     require_sif
     local i
     for ((i=0; i<120; i++)); do
-        if ! apptainer_daemon_pid >/dev/null 2>&1; then
+        if ! host_daemon_pid >/dev/null 2>&1; then
             echo "Paseo exited during startup; check ./pc logs" >&2
             exit 1
         fi
@@ -492,7 +753,7 @@ case "${1:-}" in
             docker stop "$NAME" >/dev/null \
                 && echo "Stopped (container kept; ./pc start resumes it)"
         else
-            stop_apptainer && echo "Stopped"
+            stop_host_daemon && echo "Stopped"
         fi
         ;;
     restart)
@@ -504,7 +765,7 @@ case "${1:-}" in
             fi
         else
             if [[ "$(container_state)" == "running" ]]; then
-                stop_apptainer
+                stop_host_daemon
             fi
             start
         fi
@@ -515,14 +776,20 @@ case "${1:-}" in
             docker inspect -f 'Status: {{.State.Status}}  Health: {{.State.Health.Status}}' "$NAME" 2>/dev/null \
                 || echo "Container '$NAME' does not exist"
         else
-            if pid="$(apptainer_daemon_pid)"; then
+            pid_json="$BOX/home/.paseo/paseo.pid"
+            runtime_label="Apptainer"
+            if [[ "$RUNTIME" == native ]]; then
+                pid_json="$NATIVE_HOME/.paseo/paseo.pid"
+                runtime_label="Native"
+            fi
+            if pid="$(host_daemon_pid)"; then
                 listen=""
-                if [[ -r "$BOX/home/.paseo/paseo.pid" ]]; then
-                    listen="$(sed -n 's/.*"listen":"\([^"]*\)".*/\1/p' "$BOX/home/.paseo/paseo.pid" 2>/dev/null || true)"
+                if [[ -r "$pid_json" ]]; then
+                    listen="$(sed -n 's/.*"listen":"\([^"]*\)".*/\1/p' "$pid_json" 2>/dev/null || true)"
                 fi
                 printf 'Status: running  PID: %s%s\n' "$pid" "${listen:+  Listen: $listen}"
             else
-                echo "Status: stopped (Apptainer '$NAME')"
+                echo "Status: stopped (${runtime_label} '$NAME')"
             fi
         fi
         ;;
@@ -531,14 +798,14 @@ case "${1:-}" in
             require_running
             docker logs -f "$NAME"
         else
-            if [[ ! -f "$APPTAINER_LOG_FILE" ]]; then
-                echo "No logs found at $APPTAINER_LOG_FILE; start Paseo first." >&2
+            if [[ ! -f "$HOST_LOG_FILE" ]]; then
+                echo "No logs found at $HOST_LOG_FILE; start Paseo first." >&2
                 exit 1
             fi
             if [[ "$(container_state)" == "running" ]]; then
-                tail -n 100 -f "$APPTAINER_LOG_FILE"
+                tail -n 100 -f "$HOST_LOG_FILE"
             else
-                tail -n 100 "$APPTAINER_LOG_FILE"
+                tail -n 100 "$HOST_LOG_FILE"
             fi
         fi
         ;;
@@ -547,6 +814,11 @@ case "${1:-}" in
         if [[ "$RUNTIME" == docker ]]; then
             docker exec -it -e TERM="${TERM:-xterm-256color}" \
                 --user paseo -w /workspace "$NAME" zsh
+        elif [[ "$RUNTIME" == native ]]; then
+            require_native_prefix
+            ws_dir="$(native_workspace)"
+            shell_bin="$(native_shell "$(native_path)")"
+            native_run exec "$ws_dir" "$shell_bin"
         else
             require_sif
             apptainer_run exec /workspace zsh
@@ -561,13 +833,17 @@ case "${1:-}" in
             if [[ -t 0 && -t 1 ]]; then tty+=(-t); fi
             exec docker exec "${tty[@]}" --user paseo -w "${PC_CWD:-/workspace}" \
                 "$NAME" paseo --home /home/paseo/.paseo "$@"
+        elif [[ "$RUNTIME" == native ]]; then
+            require_native_prefix
+            ws_dir="$(native_workspace)"
+            native_run exec "$ws_dir" paseo --home "$NATIVE_HOME/.paseo" "$@"
         else
             require_sif
             apptainer_run exec "${PC_CWD:-/workspace}" paseo --home /home/paseo/.paseo "$@"
         fi
         ;;
     login)
-        # Interactive harness authentication; credentials persist under /home/paseo.
+        # Interactive harness authentication; credentials persist under /home/paseo (or PC_HOME).
         harness="${2:-}"
         login_usage="${DEFAULT_LOGIN_HARNESSES// /|}"
         login_opts="${DEFAULT_LOGIN_HARNESSES// /, }"
@@ -589,6 +865,10 @@ case "${1:-}" in
         require_running
         if [[ "$RUNTIME" == docker ]]; then
             docker exec -it -e TERM="${TERM:-xterm-256color}" --user paseo "$NAME" "${login_cmd[@]}"
+        elif [[ "$RUNTIME" == native ]]; then
+            require_native_prefix
+            ws_dir="$(native_workspace)"
+            native_run call "$ws_dir" "${login_cmd[@]}"
         else
             require_sif
             apptainer_run call /workspace "${login_cmd[@]}"
@@ -596,12 +876,17 @@ case "${1:-}" in
         refresh_providers fg "$login_provider"
         ;;
     index)
-        # On-demand XERJ indexing (default: all of /workspace).
+        # On-demand XERJ indexing (default: all of /workspace or native workspace).
         require_running
         status=0
         if [[ "$RUNTIME" == docker ]]; then
             docker exec --user paseo "$NAME" /usr/local/bin/pc-xerj \
                 autoindex "${2:-/workspace}" --prefix "${3:-${PC_XERJ_PREFIX:-ax}}" || status=$?
+        elif [[ "$RUNTIME" == native ]]; then
+            require_native_prefix
+            ws_dir="$(native_workspace)"
+            native_run call "$ws_dir" "$NATIVE_PREFIX/bin/pc-xerj" \
+                autoindex "${2:-$ws_dir}" --prefix "${3:-${PC_XERJ_PREFIX:-ax}}" || status=$?
         else
             require_sif
             apptainer_run call /workspace /usr/local/bin/pc-xerj \
@@ -621,32 +906,36 @@ Usage: ./pc [--theme NAME] [--opaque]
        ./pc <management command>
 
 With no arguments or with 'tui', start Paseo if needed and open paseo-tui.
-Uses Docker when available, or Apptainer on HPC hosts.
+Uses Docker when available, Apptainer on HPC hosts, or opt-in native mode
+with PC_RUNTIME=native (no container).
 
 Management commands:
   init      One-time host setup (Docker: chown home/ to uid 1000 and create
-            the XERJ volume; Apptainer: prepare home/ and local socket dirs)
+            the XERJ volume; Apptainer/native: prepare home and runtime dirs)
   start     Create (or resume) the paseo daemon
   stop      Stop the daemon (Docker keeps the container; start resumes it)
   restart   Restart the daemon
   status    Daemon status and health
   logs      Follow daemon logs
-  shell     Interactive zsh in /workspace
+  shell     Interactive shell in /workspace (or native workspace)
   paseo     Run a Paseo administration or diagnostic command
   login     Interactive harness login: ./pc login ${login_usage}
   index     XERJ autoindex: ./pc index [PATH] [PREFIX]
 
-Environment: PC_IMAGE (Docker), PC_SIF (Apptainer, default ./paseo-box.sif),
-PC_NAME, PC_CWD (working directory inside the container), PC_GPU (Docker: 1;
-Apptainer: auto|1|0), PC_DIRS, PC_XERJ_INDEX=1, PC_XERJ_PREFIX,
-PC_XERJ_VOLUME (Docker), PC_XERJ_DIR (Apptainer bind for XERJ data),
-PC_PASEO_PORT (Apptainer, default auto), PC_XERJ_PORT (Apptainer, default
-auto), PC_RUNTIME_DIR (Apptainer local sockets/logs/PID dir).
+Environment: PC_RUNTIME (docker|apptainer|native), PC_IMAGE (Docker),
+PC_SIF (Apptainer, default ./paseo-box.sif), PC_NATIVE_PREFIX (native,
+default ./native), PC_HOME (native home dir, default ./home-native), PC_WORKSPACE
+(native workspace dir), PC_NAME, PC_CWD (working directory), PC_GPU
+(Docker: 1; Apptainer: auto|1|0), PC_DIRS, PC_XERJ_INDEX=1, PC_XERJ_PREFIX,
+PC_XERJ_VOLUME (Docker), PC_XERJ_DIR (Apptainer/native XERJ data dir),
+PC_PASEO_PORT (Apptainer/native, default auto), PC_XERJ_PORT
+(Apptainer/native, default auto), PC_RUNTIME_DIR (Apptainer/native local
+sockets/logs/PID dir).
 First start requires PASEO_PASSWORD in secrets.env. No browser or published
 port is needed.
 After editing secrets.env or dirs.txt:
-  Docker:    ./pc stop && docker rm ${DEFAULT_NAME} && ./pc start
-  Apptainer: ./pc restart
+  Docker:           ./pc stop && docker rm ${DEFAULT_NAME} && ./pc start
+  Apptainer/native: ./pc restart
 EOF
         ;;
 esac

@@ -1,5 +1,8 @@
 .git
+.paseo
 home
+home-native
+native
 dirs.txt
 secrets.env
 .env*

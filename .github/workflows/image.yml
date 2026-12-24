@@ -11,6 +11,7 @@ on:
       - paseo-box-tui
       - pc
       - build.sh
+      - versions.env
       - config/**
       - router/**
       - router-plugin/**

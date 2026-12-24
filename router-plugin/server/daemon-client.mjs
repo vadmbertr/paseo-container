@@ -5,14 +5,15 @@ import { pathToFileURL } from 'node:url';
 import { localTarget, RouteError } from './core.mjs';
 
 export async function connectLocalPaseoClient({
-  serverEntryPath = '/etc/paseo-server-entry',
+  serverEntryPath,
   reconnect = false,
   timeoutMs = 15_000,
   env = process.env,
 } = {}) {
+  const resolvedEntryPath = serverEntryPath || env.PASEO_SERVER_ENTRY || '/etc/paseo-server-entry';
   let client;
   try {
-    const entry = (await readFile(serverEntryPath, 'utf8')).trim();
+    const entry = (await readFile(resolvedEntryPath, 'utf8')).trim();
     const load = createRequire(entry);
     const { resolvePaseoHome, waitForDaemonReady, readLocalCredentialForTarget } =
       await import(pathToFileURL(load.resolve('@getpaseo/server/daemon-control')).href);

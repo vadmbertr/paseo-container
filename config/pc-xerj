@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+xerj_data="${PC_XERJ_DIR:-${XDG_DATA_HOME:-${HOME}/.local/share}/xerj}"
 if [[ -z "${XERJ_API_KEY:-}" ]]; then
-    key_file="${XDG_DATA_HOME:-${HOME}/.local/share}/xerj/admin.key"
+    key_file="${xerj_data}/admin.key"
     if [[ ! -r "$key_file" ]]; then
         printf '%s\n' 'XERJ key unavailable; start Paseo first.' >&2
         exit 1
@@ -13,7 +14,7 @@ fi
 export XERJ_API_KEY
 export XERJ_AUTH="ApiKey $XERJ_API_KEY"
 if [[ -z "${XERJ_URL:-}" ]]; then
-    url_file="${XDG_DATA_HOME:-${HOME}/.local/share}/xerj/xerj.url"
+    url_file="${xerj_data}/xerj.url"
     if [[ -r "$url_file" ]]; then
         XERJ_URL="$(<"$url_file")"
     fi

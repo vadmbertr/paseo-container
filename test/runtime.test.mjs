@@ -985,3 +985,490 @@ fi
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('native path parameterization: pc-xerj PC_XERJ_DIR, sync native seeding/migration, and paseo-box-entry inline fallback', async () => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'pc-native-t1-')));
+  try {
+    const prefix = join(dir, 'prefix');
+    const fakeBin = join(dir, 'bin');
+    const customXerjDir = join(dir, 'fast-xerj');
+    const bundledSkills = join(prefix, 'lib', 'node_modules', '@getpaseo', 'server', 'dist', 'server', 'skills');
+    await mkdir(fakeBin, { recursive: true });
+    await mkdir(customXerjDir, { recursive: true });
+    await mkdir(join(bundledSkills, 'paseo-test-skill'), { recursive: true });
+    await writeFile(join(bundledSkills, 'paseo-test-skill', 'SKILL.md'), '# bundled skill\n');
+
+    // 1. config/pc-xerj honors PC_XERJ_DIR ahead of XDG_DATA_HOME/xerj.
+    await writeFile(join(customXerjDir, 'admin.key'), 'scratch-key');
+    await writeFile(join(customXerjDir, 'xerj.url'), 'http://127.0.0.1:41111\n');
+    await writeExec(join(fakeBin, 'xerj'), '#!/usr/bin/env bash\nprintf "%s|%s\\n" "$XERJ_URL" "$XERJ_API_KEY"\n');
+    const xerjOut = execFileSync(join(REPO, 'config', 'pc-xerj'), [], {
+      env: { PATH: `${fakeBin}:${BASE_PATH}`, XDG_DATA_HOME: join(dir, 'unused-xdg'), PC_XERJ_DIR: customXerjDir },
+      encoding: 'utf8',
+    }).trim();
+    assert.equal(xerjOut, 'http://127.0.0.1:41111|scratch-key');
+
+    // 2. config/sync on a fresh native home: zero container-path leaks (excluding skills/) and idempotent.
+    const cfgSrc = join(prefix, 'opt', 'paseo-box-config');
+    await cp(join(REPO, 'config'), cfgSrc, { recursive: true });
+    await rm(join(cfgSrc, 'sync.local'), { force: true });
+
+    const nativeHome = join(dir, 'native-home');
+    const nativeEnv = {
+      PATH: BASE_PATH,
+      HOME: nativeHome,
+      PASEO_HOME: join(nativeHome, '.paseo'),
+      XDG_CONFIG_HOME: join(nativeHome, '.config'),
+      XDG_DATA_HOME: join(nativeHome, '.local', 'share'),
+      PC_RUNTIME: 'native',
+      PASEO_BOX_CONFIG_DIR: cfgSrc,
+      PASEO_BOX_ROUTER_DIR: join(prefix, 'opt', 'paseo-box', 'router-plugin'),
+      PASEO_ECOLOGITS_DIR: join(prefix, 'opt', 'paseo-ecologits'),
+      PASEO_BOX_PC_XERJ: join(prefix, 'bin', 'pc-xerj'),
+      PASEO_BUNDLED_SKILLS_DIR: bundledSkills,
+      PASEO_BOX_SHELL: '/usr/bin/bash',
+    };
+    let res = spawnSync('bash', [join(cfgSrc, 'sync')], { env: nativeEnv, encoding: 'utf8' });
+    assert.equal(res.status, 0, res.stderr);
+
+    const ocCfg = JSON.parse(await readFile(join(nativeHome, '.config', 'opencode', 'opencode.jsonc'), 'utf8'));
+    assert.equal(ocCfg.shell, '/usr/bin/bash');
+    assert.deepEqual(ocCfg.plugins, [`file://${cfgSrc}/opencode/plugins/alan-models`]);
+    assert.deepEqual(ocCfg.mcp.servers.xerj, { type: 'local', command: [join(prefix, 'bin', 'pc-xerj'), 'mcp'] });
+    assert.ok(ocCfg.policies.some((p) => p.resource === 'subagent:*' && p.effect === 'deny'));
+    assert.ok(existsSync(join(nativeHome, '.config', 'opencode', 'skills', 'paseo-test-skill', 'SKILL.md')));
+
+    const paseoCfg = JSON.parse(await readFile(join(nativeHome, '.paseo', 'config.json'), 'utf8'));
+    assert.equal(paseoCfg.plugins['paseo-ecologits'].path, join(prefix, 'opt', 'paseo-ecologits'));
+    assert.equal(paseoCfg.plugins['paseo-box-router'].path, join(prefix, 'opt', 'paseo-box', 'router-plugin'));
+
+    // Executable grep-leak check across all seeded config/prompt files (excluding skills/).
+    const managedFiles = [
+      join(nativeHome, '.paseo', 'config.json'),
+      join(nativeHome, '.config', 'opencode', 'opencode.jsonc'),
+      join(nativeHome, '.config', 'opencode', 'AGENTS.md'),
+      join(nativeHome, '.config', 'opencode', 'agents', 'orchestrator.md'),
+      join(nativeHome, '.vibe', 'AGENTS.md'),
+      join(nativeHome, '.vibe', 'config.toml'),
+    ];
+    for (const file of managedFiles) {
+      const content = await readFile(file, 'utf8');
+      assert.doesNotMatch(
+        content,
+        /(?:^|[^A-Za-z0-9_.-])\/(?:opt\/paseo|etc\/opencode|usr\/local\/bin|bin\/zsh)/,
+        `container path leaked into ${file}`,
+      );
+    }
+
+    const ocSnap = await readFile(join(nativeHome, '.config', 'opencode', 'opencode.jsonc'), 'utf8');
+    const paseoSnap = await readFile(join(nativeHome, '.paseo', 'config.json'), 'utf8');
+    res = spawnSync('bash', [join(cfgSrc, 'sync')], { env: nativeEnv, encoding: 'utf8' });
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(await readFile(join(nativeHome, '.config', 'opencode', 'opencode.jsonc'), 'utf8'), ocSnap);
+    assert.equal(await readFile(join(nativeHome, '.paseo', 'config.json'), 'utf8'), paseoSnap);
+
+    // 3. Pre-seeded container home migrated to native: box-managed files migrate with zero duplicate prompts.
+    const migHome = join(dir, 'migrated-home');
+    const containerEnv = {
+      PATH: BASE_PATH,
+      HOME: migHome,
+      PASEO_HOME: join(migHome, '.paseo'),
+      XDG_CONFIG_HOME: join(migHome, '.config'),
+      XDG_DATA_HOME: join(migHome, '.local', 'share'),
+    };
+    res = spawnSync('bash', [join(cfgSrc, 'sync')], { env: containerEnv, encoding: 'utf8' });
+    assert.equal(res.status, 0, res.stderr);
+    const preMig = JSON.parse(await readFile(join(migHome, '.paseo', 'config.json'), 'utf8'));
+    preMig.daemon.appendSystemPrompt += '\n\nKeep user custom rule.';
+    await writeFile(join(migHome, '.paseo', 'config.json'), JSON.stringify(preMig, null, 2));
+
+    const migNativeEnv = { ...nativeEnv, HOME: migHome, PASEO_HOME: join(migHome, '.paseo'), XDG_CONFIG_HOME: join(migHome, '.config'), XDG_DATA_HOME: join(migHome, '.local', 'share') };
+    res = spawnSync('bash', [join(cfgSrc, 'sync')], { env: migNativeEnv, encoding: 'utf8' });
+    assert.equal(res.status, 0, res.stderr);
+
+    for (const file of [
+      join(migHome, '.paseo', 'config.json'),
+      join(migHome, '.config', 'opencode', 'opencode.jsonc'),
+      join(migHome, '.config', 'opencode', 'agents', 'orchestrator.md'),
+      join(migHome, '.vibe', 'config.toml'),
+    ]) {
+      const content = await readFile(file, 'utf8');
+      assert.doesNotMatch(content, /(?:^|[^A-Za-z0-9_.-])\/(?:opt\/paseo|etc\/opencode|usr\/local\/bin|bin\/zsh)/, `stale container path in ${file}`);
+    }
+    const postMig = JSON.parse(await readFile(join(migHome, '.paseo', 'config.json'), 'utf8'));
+    const paras = postMig.daemon.appendSystemPrompt.split('\n\n');
+    assert.equal(paras.at(-1), 'Keep user custom rule.');
+    assert.equal(new Set(paras).size, paras.length);
+    assert.equal(paras.filter((p) => p.includes('orchestrator.md')).length, 1);
+
+    const migSnap = await readFile(join(migHome, '.paseo', 'config.json'), 'utf8');
+    res = spawnSync('bash', [join(cfgSrc, 'sync')], { env: migNativeEnv, encoding: 'utf8' });
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(await readFile(join(migHome, '.paseo', 'config.json'), 'utf8'), migSnap);
+
+    // 4. paseo-box-entry inline fallback executes command args cleanly when paseo-docker-entrypoint is absent.
+    const cleanBin = await makeCleanBin(dir);
+    const entryHome = join(dir, 'entry-home');
+    res = spawnSync(join(REPO, 'paseo-box-entry'), ['bash', '-c', 'printf "%s|%s\\n" "$PASEO_HOME" "$XDG_CONFIG_HOME"'], {
+      env: { PATH: cleanBin, HOME: entryHome },
+      encoding: 'utf8',
+    });
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(res.stdout.trim(), `${entryHome}/.paseo|${entryHome}/.config`);
+    assert.ok(existsSync(join(entryHome, '.paseo')));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('versions.env matches Dockerfile pins and build.sh native sync stages base, overlay, Nix, and hooks', async () => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'pc-native-build-')));
+  try {
+    // 1. Verify versions.env pins match Dockerfile (when running in base repo where versions.env exists).
+    if (existsSync(join(REPO, 'versions.env'))) {
+      const dockerfile = await readFile(join(REPO, 'Dockerfile'), 'utf8');
+      const versionsText = await readFile(join(REPO, 'versions.env'), 'utf8');
+      const versions = {};
+      for (const line of versionsText.split('\n')) {
+        const m = /^([A-Z0-9_]+)="([^"]*)"$/.exec(line.trim());
+        if (m) versions[m[1]] = m[2];
+      }
+      assert.match(dockerfile, new RegExp(`ARG BASE=ghcr\\.io/getpaseo/paseo:${versions.PASEO_VERSION.replace(/\./g, '\\.')}`));
+      assert.match(dockerfile, new RegExp(`@opencode/cli@${versions.OPENCODE_VERSION.replace(/\./g, '\\.')} bun@${versions.BUN_VERSION.replace(/\./g, '\\.')}`));
+      assert.match(dockerfile, new RegExp(`astral-sh/uv:${versions.UV_VERSION.replace(/\./g, '\\.')}`));
+      assert.match(dockerfile, new RegExp(`mistral-vibe@${versions.MISTRAL_VIBE_VERSION.replace(/\./g, '\\.')}`));
+      assert.match(dockerfile, new RegExp(`ARG XERJ_VERSION=${versions.XERJ_VERSION.replace(/\./g, '\\.')}`));
+      assert.match(dockerfile, new RegExp(`ARG PASEO_ECOLOGITS_VERSION=${versions.PASEO_ECOLOGITS_VERSION.replace(/\./g, '\\.')}`));
+      assert.match(dockerfile, new RegExp(`ARG PASEO_TUI_VERSION=${versions.PASEO_TUI_VERSION.replace(/\./g, '\\.')}`));
+      assert.match(versions.NIXPKGS_REV, /^[0-9a-f]{40}$/);
+    }
+
+    // 2. Mocked overlay native sync (also exercises base staging, Nix per-tool install, npm flat layout, and native-install.local).
+    const baseDir = join(dir, 'base-repo');
+    const overlayDir = join(dir, 'overlay-repo');
+    const prefix = join(dir, 'native-prefix');
+    const cacheDir = join(dir, 'cache');
+    const nixProfile = join(dir, 'nix-profile');
+    const mockBin = join(dir, 'mock-bin');
+    const cleanBin = await makeCleanBin(dir);
+    for (const tool of ['grep', 'head', 'install', 'ln', 'sha256sum', 'tar', 'test', 'uname', 'dirname', 'basename']) {
+      const found = spawnSync('/bin/bash', ['-c', `PATH=${BASE_PATH} command -v ${tool}`], { encoding: 'utf8' });
+      const target = found.stdout.trim();
+      if (found.status === 0 && target && !existsSync(join(cleanBin, tool))) {
+        await symlink(target, join(cleanBin, tool));
+      }
+    }
+    const callsLog = join(dir, 'calls.log');
+
+    await mkdir(baseDir, { recursive: true });
+    await mkdir(join(overlayDir, 'config'), { recursive: true });
+    await mkdir(mockBin, { recursive: true });
+    await cp(join(REPO, 'config'), join(baseDir, 'config'), { recursive: true });
+    await cp(join(REPO, 'router'), join(baseDir, 'router'), { recursive: true });
+    await cp(join(REPO, 'router-plugin'), join(baseDir, 'router-plugin'), { recursive: true });
+    await copyFile(join(REPO, 'paseo-box-entry'), join(baseDir, 'paseo-box-entry'));
+    await copyFile(join(REPO, 'paseo-box-tui'), join(baseDir, 'paseo-box-tui'));
+    await copyFile(join(REPO, 'build.sh'), join(overlayDir, 'build.sh'));
+    await chmod(join(overlayDir, 'build.sh'), 0o755);
+    if (existsSync(join(REPO, 'versions.env'))) {
+      await copyFile(join(REPO, 'versions.env'), join(baseDir, 'versions.env'));
+    } else {
+      await writeFile(join(baseDir, 'versions.env'), [
+        'PASEO_VERSION="0.17.4"',
+        'OPENCODE_VERSION="2.3.0"',
+        'BUN_VERSION="1.5.0"',
+        'UV_VERSION="0.13.8"',
+        'MISTRAL_VIBE_VERSION="3.2.0"',
+        'XERJ_VERSION="v1.0.0-rc.105"',
+        'PASEO_ECOLOGITS_VERSION="v0.1.1"',
+        'PASEO_ECOLOGITS_REPO="vadmbertr/paseo-ecologits"',
+        'PASEO_TUI_VERSION="latest"',
+        'PASEO_TUI_REPO="vadmbertr/paseo-tui"',
+        'NIXPKGS_REV="ac62194c3917d5f474c1a844b6fd6da2db95077d"',
+        '',
+      ].join('\n'));
+    }
+    await writeFile(
+      join(overlayDir, 'Dockerfile'),
+      'ARG BASE=ghcr.io/vadmbertr/paseo-container:sha-1111111111111111111111111111111111111111\nFROM ${BASE}\n',
+    );
+    await writeFile(join(overlayDir, 'config', 'overlay-marker.txt'), 'overlay-ok\n');
+    await writeExec(join(overlayDir, 'config', 'native-install.local'), `#!/usr/bin/env bash
+printf 'LOCAL_HOOK|%s|%s\\n' "$PREFIX" "$TARGETARCH" >> ${JSON.stringify(callsLog)}
+`);
+
+    // Mock nix, npm, git, curl, and pre-installed uv/xerj/paseo-tui stubs to keep unit test offline.
+    await mkdir(join(prefix, 'bin'), { recursive: true });
+    await writeExec(join(prefix, 'bin', 'uv'), `#!/usr/bin/env bash
+if [[ "\${1:-}" == "--version" ]]; then echo "uv 0.13.8"; exit 0; fi
+printf 'UV|%s|%s\\n' "$UV_TOOL_DIR" "$*" >> ${JSON.stringify(callsLog)}
+`);
+    await writeExec(join(prefix, 'bin', 'xerj'), '#!/usr/bin/env bash\necho "xerj v1.0.0-rc.105"\n');
+    await writeExec(join(prefix, 'bin', 'paseo-tui'), '#!/usr/bin/env bash\necho "paseo-tui 0.1.3"\n');
+
+    await writeExec(join(mockBin, 'nix'), `#!/usr/bin/env bash
+printf 'NIX|%s\\n' "$*" >> ${JSON.stringify(callsLog)}
+mkdir -p ${JSON.stringify(join(nixProfile, 'bin'))}
+for t in gh rg zsh; do
+  printf '#!/usr/bin/env bash\\necho ok\\n' > ${JSON.stringify(join(nixProfile, 'bin'))}/"$t"
+  chmod +x ${JSON.stringify(join(nixProfile, 'bin'))}/"$t"
+done
+`);
+    await writeExec(join(mockBin, 'npm'), `#!/usr/bin/env bash
+printf 'NPM|%s\\n' "$*" >> ${JSON.stringify(callsLog)}
+if [[ "$1" == "install" ]]; then
+  srv="${prefix}/lib/node_modules/@getpaseo/server"
+  cli="${prefix}/lib/node_modules/@getpaseo/client"
+  mkdir -p "$srv/dist/scripts" "$srv/node_modules/node-pty" "$cli"
+  printf 'console.log("server");\\n' > "$srv/dist/scripts/supervisor-entrypoint.js"
+  printf '{"name":"@getpaseo/server","exports":{"./daemon-control":"./dc.js"}}\\n' > "$srv/package.json"
+  printf 'module.exports = {};\\n' > "$srv/dc.js"
+  printf '{"name":"node-pty","main":"index.js"}\\n' > "$srv/node_modules/node-pty/package.json"
+  printf 'module.exports = {};\\n' > "$srv/node_modules/node-pty/index.js"
+  printf '{"name":"@getpaseo/client","exports":{"./node":"./node.js"}}\\n' > "$cli/package.json"
+  printf 'module.exports = {};\\n' > "$cli/node.js"
+fi
+`);
+    await writeExec(join(mockBin, 'git'), `#!/usr/bin/env bash
+if [[ "$1" == "clone" ]]; then
+  dest="\${@: -1}"
+  mkdir -p "$dest/bin"
+  printf '#!/usr/bin/env node\\n' > "$dest/bin/report.mjs"
+  printf '#!/usr/bin/env node\\n' > "$dest/bin/backfill.mjs"
+  exit 0
+fi
+exit 1
+`);
+    await writeExec(join(mockBin, 'curl'), `#!/usr/bin/env bash
+if [[ "$*" == *"/releases/latest"* ]]; then
+  echo '{"tag_name":"v0.1.3","assets":[]}'
+  exit 0
+fi
+exit 0
+`);
+
+    // Native mode rejects build and publish.
+    let res = spawnSync(join(overlayDir, 'build.sh'), ['build'], {
+      env: { PATH: `${mockBin}:${cleanBin}`, PC_RUNTIME: 'native' },
+      encoding: 'utf8',
+    });
+    assert.notEqual(res.status, 0);
+    assert.match(res.stderr, /requires Docker/);
+
+    // Missing PC_BASE_REPO prints clear clone instructions.
+    res = spawnSync(join(overlayDir, 'build.sh'), ['sync'], {
+      env: {
+        PATH: `${mockBin}:${cleanBin}`,
+        PC_RUNTIME: 'native',
+        PC_NATIVE_PREFIX: prefix,
+        PC_BASE_REPO: join(dir, 'missing-base'),
+      },
+      encoding: 'utf8',
+    });
+    assert.notEqual(res.status, 0);
+    assert.match(res.stderr, /git clone/);
+
+    // Full mocked native sync succeeds and wires prefix, Nix profile, server entry, and overlay hook.
+    res = spawnSync(join(overlayDir, 'build.sh'), [], {
+      env: {
+        PATH: `${mockBin}:${cleanBin}`,
+        PC_RUNTIME: 'native',
+        PC_NATIVE_PREFIX: prefix,
+        PC_BASE_REPO: baseDir,
+        PC_CACHE_DIR: cacheDir,
+        PC_NIX_PROFILE: nixProfile,
+      },
+      encoding: 'utf8',
+    });
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal((await stat(prefix)).mode & 0o777, 0o700);
+    assert.equal((await readFile(join(prefix, 'etc', 'nix-bin'), 'utf8')).trim(), join(nixProfile, 'bin'));
+    assert.equal(
+      (await readFile(join(prefix, 'etc', 'paseo-server-entry'), 'utf8')).trim(),
+      join(prefix, 'lib', 'node_modules', '@getpaseo', 'server', 'dist', 'scripts', 'supervisor-entrypoint.js'),
+    );
+    assert.ok(existsSync(join(prefix, 'opt', 'paseo-box-config', 'overlay-marker.txt')));
+    assert.ok(existsSync(join(prefix, 'bin', 'paseo-box-entry')));
+    assert.ok(existsSync(join(prefix, 'bin', 'paseo-box-tui')));
+    assert.ok(existsSync(join(prefix, 'bin', 'pc-xerj')));
+    assert.ok(existsSync(join(prefix, 'bin', 'paseo-role')));
+    const logText = await readFile(callsLog, 'utf8');
+    assert.match(logText, /NIX\|profile install --profile .* github:NixOS\/nixpkgs\/ac62194c3917d5f474c1a844b6fd6da2db95077d#gh/);
+    assert.match(logText, /NPM\|install -g --prefix .* @getpaseo\/cli@0\.17\.4 @getpaseo\/server@0\.17\.4 @getpaseo\/client@0\.17\.4 @opencode\/cli@2\.3\.0 bun@1\.5\.0/);
+    assert.match(logText, /UV\|.*mistral-vibe@3\.2\.0/);
+    assert.match(logText, new RegExp(`LOCAL_HOOK\\|${prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\|(amd64|arm64)`));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('pc PC_RUNTIME=native manages lifecycle, secrets.env literal parsing, PC_HOME, workspace, login, index, and tui', async () => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'pc-native-run-')));
+  const box = join(dir, 'box');
+  let envBase;
+  try {
+    const prefix = join(dir, 'prefix');
+    const pcHome = join(dir, 'scratch-home');
+    const runDir = join(dir, 'scratch-run');
+    const xerjDir = join(dir, 'scratch-xerj');
+    const wsDir = join(dir, 'projects');
+    const cleanBin = await makeCleanBin(dir);
+    const callsLog = join(dir, 'native-calls.log');
+
+    await mkdir(box, { recursive: true });
+    await mkdir(join(prefix, 'bin'), { recursive: true });
+    await mkdir(join(prefix, 'etc'), { recursive: true });
+    await mkdir(join(prefix, 'opt', 'paseo-box', 'router-plugin', 'server'), { recursive: true });
+    await mkdir(wsDir, { recursive: true });
+    await setupBoxCopy(box, ['pc']);
+
+    // Mock daemon-client.mjs inside $prefix/opt/paseo-box/router-plugin/server/.
+    await writeFile(
+      join(prefix, 'opt', 'paseo-box', 'router-plugin', 'server', 'daemon-client.mjs'),
+      `import { appendFileSync } from 'node:fs';
+export async function connectLocalPaseoClient() {
+  return {
+    client: {
+      async refreshProvidersSnapshot(arg) {
+        appendFileSync(${JSON.stringify(callsLog)}, 'REFRESH|' + JSON.stringify(arg) + '|' + (process.env.PASEO_PASSWORD || '') + '\\n');
+      },
+      async getProvidersSnapshot() {
+        return { entries: [{ provider: 'vibe', status: 'ready' }] };
+      },
+      async close() {},
+    },
+  };
+}
+`,
+    );
+
+    // Mock binaries inside $prefix/bin.
+    await writeExec(join(prefix, 'bin', 'paseo-box-entry'), `#!/usr/bin/env bash
+if (($#)); then
+  exec "$@"
+fi
+printf 'DAEMON|HOME=%s|PASEO_HOME=%s|WS=%s|PWD=%s|XERJ=%s|PW=%s|Q=%s|DOLLAR=%s|EXPORTED=%s|NOISY=%s|LISTEN=%s\\n' \
+  "$HOME" "$PASEO_HOME" "$PC_WORKSPACE" "$PWD" "\${PC_XERJ_DIR:-}" "\${PASEO_PASSWORD:-}" "\${QUOTED_VAL:-}" "\${DOLLAR_VAL:-}" "\${IGNORED_EXPORT:-}" "\${NOISY_HOST_VAR:-}" "\${PASEO_LISTEN:-}" >> ${JSON.stringify(callsLog)}
+trap 'exit 0' TERM INT
+echo "mock native daemon started"
+while true; do sleep 1; done
+`);
+    await writeExec(join(prefix, 'bin', 'paseo'), `#!/usr/bin/env bash
+printf 'PASEO|PWD=%s|ARGS=%s\\n' "$PWD" "$*" >> ${JSON.stringify(callsLog)}
+`);
+    await writeExec(join(prefix, 'bin', 'pc-xerj'), `#!/usr/bin/env bash
+printf 'XERJ|DIR=%s|ARGS=%s\\n' "\${PC_XERJ_DIR:-}" "$*" >> ${JSON.stringify(callsLog)}
+exit 3
+`);
+    await writeExec(join(prefix, 'bin', 'vibe-acp'), `#!/usr/bin/env bash
+printf 'VIBE_LOGIN|HOME=%s|ARGS=%s\\n' "$HOME" "$*" >> ${JSON.stringify(callsLog)}
+`);
+    await writeExec(join(prefix, 'bin', 'paseo-box-tui'), `#!/usr/bin/env bash
+printf 'TUI|LISTEN=%s|SHELL=%s|ARGS=%s\\n' "\${PASEO_LISTEN:-}" "\${PASEO_TUI_TERMINAL_SHELL:-}" "$*" >> ${JSON.stringify(callsLog)}
+`);
+
+    envBase = {
+      PATH: cleanBin,
+      PC_RUNTIME: 'native',
+      PC_NATIVE_PREFIX: prefix,
+      PC_HOME: pcHome,
+      PC_RUNTIME_DIR: runDir,
+      PC_XERJ_DIR: xerjDir,
+      PC_NAME: 'nattest',
+      NOISY_HOST_VAR: 'should-be-scrubbed',
+    };
+
+    // 1. init with default PC_HOME creates $BOX/home-native (0700) without touching $BOX/home.
+    const envDefaultHome = { ...envBase };
+    delete envDefaultHome.PC_HOME;
+    let res = spawnSync(join(box, 'pc'), ['init'], { env: envDefaultHome, encoding: 'utf8' });
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal((await stat(join(box, 'home-native'))).mode & 0o777, 0o700);
+    assert.equal(existsSync(join(box, 'home')), false);
+
+    // 1b. init with explicit PC_HOME creates PC_HOME, PC_RUNTIME_DIR, PC_XERJ_DIR (0700) without touching $BOX/home.
+    res = spawnSync(join(box, 'pc'), ['init'], { env: envBase, encoding: 'utf8' });
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal((await stat(pcHome)).mode & 0o777, 0o700);
+    assert.equal((await stat(runDir)).mode & 0o777, 0o700);
+    assert.equal((await stat(xerjDir)).mode & 0o777, 0o700);
+    assert.equal(existsSync(join(box, 'home')), false);
+
+    // 2. Write dirs.txt (with missing path first, then real /workspace) and secrets.env with edge cases.
+    await writeFile(join(box, 'dirs.txt'), `/nonexistent:/data\n${wsDir}:/workspace:rw\n`);
+    await writeFile(
+      join(box, 'secrets.env'),
+      '# comment\r\nPASEO_PASSWORD=from-file\r\nQUOTED_VAL="keep-quotes"\r\nDOLLAR_VAL=$HOME_LITERAL\r\nexport IGNORED_EXPORT=nope\r\n1BAD_KEY=nope\r\n',
+    );
+
+    // 3. start launches daemon with caller PASEO_PASSWORD override and literal secrets.env parsing.
+    res = spawnSync(join(box, 'pc'), ['start'], {
+      env: { ...envBase, PASEO_PASSWORD: 'caller-override-pw' },
+      encoding: 'utf8',
+    });
+    assert.equal(res.status, 0, res.stderr);
+
+    let started = false;
+    for (let i = 0; i < 200; i += 1) {
+      const log = await readFile(join(runDir, 'daemon.log'), 'utf8').catch(() => '');
+      if (log.includes('mock native daemon started')) {
+        started = true;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.ok(started, 'mock native daemon did not start');
+
+    await writeFile(
+      join(pcHome, '.paseo', 'paseo.pid'),
+      JSON.stringify({ pid: 456, listen: '127.0.0.1:42222' }),
+    );
+    res = spawnSync(join(box, 'pc'), ['status'], { env: envBase, encoding: 'utf8' });
+    assert.equal(res.status, 0, res.stderr);
+    assert.match(res.stdout, /Status: running/);
+    assert.match(res.stdout, /Listen: 127\.0\.0\.1:42222/);
+
+    // 4. paseo, index, login, and tui subcommands all work natively.
+    res = spawnSync(join(box, 'pc'), ['paseo', 'ls'], { env: envBase, encoding: 'utf8' });
+    assert.equal(res.status, 0, res.stderr);
+
+    res = spawnSync(join(box, 'pc'), ['index'], { env: envBase, encoding: 'utf8' });
+    assert.equal(res.status, 0, res.stderr);
+
+    res = spawnSync(join(box, 'pc'), ['login', 'vibe'], { env: envBase, encoding: 'utf8' });
+    assert.equal(res.status, 0, res.stderr);
+
+    res = spawnSync(
+      PYTHON3,
+      [
+        '-c',
+        'import os, pty, subprocess, sys; m, s = pty.openpty(); rc = subprocess.run(sys.argv[1:], stdin=s, stdout=s, stderr=s).returncode; os.close(s); os.close(m); raise SystemExit(rc)',
+        join(box, 'pc'),
+        'tui',
+        '--opaque',
+      ],
+      { env: { ...envBase, PATH: `${cleanBin}:/usr/bin`, PASEO_TUI_TERMINAL_SHELL: '/bin/bash' }, encoding: 'utf8' },
+    );
+    assert.equal(res.status, 0, res.stderr);
+
+    // 5. stop terminates daemon cleanly.
+    res = spawnSync(join(box, 'pc'), ['stop'], { env: envBase, encoding: 'utf8' });
+    assert.equal(res.status, 0, res.stderr);
+    res = spawnSync(join(box, 'pc'), ['status'], { env: envBase, encoding: 'utf8' });
+    assert.match(res.stdout, /Status: stopped \(Native 'nattest'\)/);
+
+    const calls = await readFile(callsLog, 'utf8');
+    assert.match(
+      calls,
+      new RegExp(`DAEMON\\|HOME=${pcHome}\\|PASEO_HOME=${pcHome}/\\.paseo\\|WS=${wsDir}\\|PWD=${wsDir}\\|XERJ=${xerjDir}\\|PW=caller-override-pw\\|Q="keep-quotes"\\|DOLLAR=\\$HOME_LITERAL\\|EXPORTED=\\|NOISY=\\|LISTEN=127\\.0\\.0\\.1:auto`),
+    );
+    assert.match(calls, new RegExp(`PASEO\\|PWD=${wsDir}\\|ARGS=--home ${pcHome}/\\.paseo ls`));
+    assert.match(calls, new RegExp(`XERJ\\|DIR=${xerjDir}\\|ARGS=autoindex ${wsDir} --prefix ax`));
+    assert.match(calls, new RegExp(`VIBE_LOGIN\\|HOME=${pcHome}\\|ARGS=--setup`));
+    assert.match(calls, /REFRESH\|\{"providers":\["vibe"\]\}\|from-file/);
+    assert.match(calls, /TUI\|LISTEN=127\.0\.0\.1:auto\|SHELL=\/bin\/bash\|ARGS=--opaque/);
+  } finally {
+    if (envBase) spawnSync(join(box, 'pc'), ['stop'], { env: envBase, encoding: 'utf8' });
+    await rm(dir, { recursive: true, force: true });
+  }
+});
