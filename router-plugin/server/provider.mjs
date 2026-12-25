@@ -8,6 +8,7 @@ import {
   DEFAULT_COMPACTOR_CANDIDATES,
   discoverAlanModelIds,
   rankAlanCompactorModels,
+  summarizeSessionTitle,
 } from './alan-compactor.mjs';
 import {
   bounded,
@@ -234,6 +235,57 @@ function summarizeToolCall(raw) {
   return '';
 }
 
+const TERMINAL_TOOL_STATUSES = new Set(['completed', 'failed', 'canceled']);
+
+function normalizeAskQuestions(rawQuestions) {
+  if (!Array.isArray(rawQuestions)) return [];
+  return rawQuestions
+    .filter((q) => q && typeof q.question === 'string' && q.question.trim())
+    .map((q, idx) => ({
+      id: String(idx),
+      header: typeof q.header === 'string' && q.header.trim() ? q.header.trim() : `Question ${idx + 1}`,
+      question: q.question.trim(),
+      options: (Array.isArray(q.options) ? q.options : []).map((o) => (typeof o === 'string' ? { label: o } : o)),
+      multiSelect: q.is_multi_select === true || q.multiSelect === true,
+      allowOther: true,
+    }));
+}
+
+function extractAskQuestionAnswer(answers, q, idx) {
+  if (!answers) return '';
+  const val = Array.isArray(answers)
+    ? answers[idx]
+    : (typeof answers === 'object' ? (answers[q.header] ?? answers[q.question] ?? answers[q.id]) : undefined);
+  if (Array.isArray(val)) return val.map((v) => String(v ?? '').trim()).filter(Boolean).join(', ');
+  return typeof val === 'string' ? val.trim() : '';
+}
+
+function formatAskQuestionReply(questions, response) {
+  if (response?.behavior === 'deny') {
+    return 'The user dismissed the question without selecting an option.';
+  }
+  const answers = response?.updatedInput?.answers;
+  const formatted = questions.map((q, idx) => ({
+    question: q.question,
+    answer: extractAskQuestionAnswer(answers, q, idx),
+  }));
+  if (!formatted.some((entry) => entry.answer)) {
+    throw new Error('At least one non-empty answer is required.');
+  }
+  return `Answers to your questions:\n\n${formatted.map((entry) => `${entry.question}\n${entry.answer}`).join('\n\n')}`;
+}
+
+function isDefaultOrAutoTitle(currentTitle, userText) {
+  const trimmed = typeof currentTitle === 'string' ? currentTitle.trim() : '';
+  if (!trimmed) return true;
+  const lower = trimmed.toLowerCase();
+  if (lower === 'orchestrator router' || lower === 'untitled session') return true;
+  const normalizedPrompt = String(userText ?? '').replace(/\s+/g, ' ').trim();
+  if (!normalizedPrompt) return false;
+  const normalizedTitle = trimmed.replace(/\s+/g, ' ').replace(/(?:\.\.\.|…)$/, '').trim();
+  return Boolean(normalizedTitle) && normalizedPrompt.startsWith(normalizedTitle);
+}
+
 function normalizePersistence(raw) {
   if (!raw || raw.version !== 1 || !raw.data || typeof raw.data !== 'object') {
     return {
@@ -248,6 +300,7 @@ function normalizePersistence(raw) {
       backingHistory: [],
       childAgentIds: [],
       turnLedger: [],
+      titleSummarized: false,
     };
   }
   const d = raw.data;
@@ -272,6 +325,7 @@ function normalizePersistence(raw) {
     backingHistory: Array.isArray(d.backingHistory) ? d.backingHistory.slice(-20) : [],
     childAgentIds: Array.isArray(d.childAgentIds) ? d.childAgentIds.slice(-40) : [],
     turnLedger: Array.isArray(d.turnLedger) ? d.turnLedger.slice(-20) : [],
+    titleSummarized: d.titleSummarized === true,
   };
 }
 
@@ -281,6 +335,8 @@ export function createRouterEngine({
   connectClient = () => connectLocalPaseoClient({ reconnect: true }),
   compactFn = compactSessionForHandover,
   discoverAlanFn = discoverAlanModelIds,
+  summarizeTitle = summarizeSessionTitle,
+  fetchImpl,
   gitStatusFn = readGitStatusSummary,
   policyLoader = loadDaemonPolicyText,
   conversationDirectory,
@@ -1006,10 +1062,34 @@ export function createRouterEngine({
           };
         }
 
+        async function summarizeAndApplySessionTitle(session, userText) {
+          try {
+            const client = await getClient();
+            if (typeof client.updateAgent !== 'function') return;
+            const routes = await loadRoutes(routesPath).catch(() => ({}));
+            const title = await summarizeTitle(userText, {
+              env,
+              ...(fetchImpl ? { fetchImpl } : {}),
+              preferences: routes?.router?.compactorCandidates,
+            });
+            if (!title) return;
+            if (typeof client.fetchAgent === 'function') {
+              const snap = await bounded(() => client.fetchAgent(session.frontAgentId), 5_000).catch(() => null);
+              const currentTitle = snap?.agent?.title?.trim();
+              if (currentTitle && !isDefaultOrAutoTitle(currentTitle, userText)) {
+                return;
+              }
+            }
+            await bounded(() => client.updateAgent(session.frontAgentId, { name: title }), 5_000);
+          } catch {
+            // Title summarization is strictly best-effort and must never disturb the active turn.
+          }
+        }
+
         async function runBackingTurn({ client, session, backingAgentId, promptText, stallTimeoutMs }) {
           const toolCalls = new Map();
           const assistantSnapshots = new Map();
-          const messageId = randomUUID();
+          let currentMessageId = randomUUID();
           const settled = Promise.withResolvers();
           if (session.canceledByUser) return { status: 'canceled' };
           let lastAssistantText = '';
@@ -1023,9 +1103,13 @@ export function createRouterEngine({
           let deliveryConfirmed = false;
           let sendError;
           let reconciling = false;
-          const matchesDispatch = (item) => (item.type === 'user_message' && item.clientMessageId === messageId)
-            || (item.type === 'tool_call' && item.callId === `paseo-agent-message:${messageId}`);
+          let askQuestionHandoff = null;
+          const seenAskQuestionIds = new Set();
+          const matchesDispatch = (item) => (item.type === 'user_message' && item.clientMessageId === currentMessageId)
+            || (item.type === 'tool_call' && item.callId === `paseo-agent-message:${currentMessageId}`);
           const hasPendingPermission = () => [...session.pendingPermissions.values()].some(({ agentId }) => agentId === backingAgentId);
+          const hasPendingSyntheticAskQuestion = () => [...session.pendingPermissions.values()]
+            .some((req) => req.agentId === backingAgentId && req.syntheticAskQuestion);
           const releasePermissions = () => {
             unsubEvents();
             if (typeof unsubTimeline === 'function') unsubTimeline();
@@ -1035,11 +1119,24 @@ export function createRouterEngine({
           session.permissionSubscriptions.add(releasePermissions);
 
           return await new Promise((resolve) => {
+            const clearSyntheticAskQuestions = () => {
+              for (const [id, req] of [...session.pendingPermissions]) {
+                if (req.agentId === backingAgentId && req.syntheticAskQuestion) {
+                  req.acknowledge();
+                  session.pendingPermissions.delete(id);
+                  emit({ type: 'session.permission_resolved', sessionId: session.id, permissionId: id });
+                }
+              }
+            };
+
             const finish = (outcome) => {
               if (done) return;
               done = true;
+              askQuestionHandoff?.cancelSettled.resolve();
               settled.resolve();
               if (stallTimer) clearTimeout(stallTimer);
+              stallTimer = null;
+              clearSyntheticAskQuestions();
               if (!hasPendingPermission()) releasePermissions();
               if (usageSubscription) void usageSubscription.release().catch(() => {});
               session.activeBackingInterrupt = null;
@@ -1053,7 +1150,10 @@ export function createRouterEngine({
 
             const bumpStall = () => {
               clearTimeout(stallTimer);
-              if (!done && sendStarted) stallTimer = setTimeout(() => void reconcile(), stallTimeoutMs);
+              stallTimer = null;
+              if (!done && sendStarted && !askQuestionHandoff && !hasPendingSyntheticAskQuestion()) {
+                stallTimer = setTimeout(() => void reconcile(), stallTimeoutMs);
+              }
             };
 
             const reconcile = async () => {
@@ -1103,7 +1203,7 @@ export function createRouterEngine({
               if (Array.isArray(agent?.pendingPermissions)) {
                 const pending = new Set(agent.pendingPermissions.map(({ id }) => id));
                 for (const [id, request] of session.pendingPermissions) {
-                  if (request.agentId === backingAgentId && !pending.has(id)) resolvePermission(id);
+                  if (request.agentId === backingAgentId && !request.syntheticAskQuestion && !pending.has(id)) resolvePermission(id);
                 }
                 for (const request of agent.pendingPermissions) requestPermission(request);
               }
@@ -1170,6 +1270,87 @@ export function createRouterEngine({
               });
             };
 
+            const bridgeAskQuestionToolCall = (raw) => {
+              if (raw.name !== 'ask_question') return;
+              const rawCallId = raw.callId ?? raw.id;
+              const permissionId = `ask-question:${rawCallId ?? randomUUID()}`;
+              if (TERMINAL_TOOL_STATUSES.has(raw.status)) {
+                if (rawCallId && session.pendingPermissions.get(permissionId)?.syntheticAskQuestion) {
+                  resolvePermission(permissionId);
+                }
+                return;
+              }
+              if (rawCallId && (seenAskQuestionIds.has(permissionId) || session.pendingPermissions.has(permissionId))) return;
+              const questions = normalizeAskQuestions(raw.detail?.input?.questions);
+              if (!questions.length) return;
+              if (rawCallId) seenAskQuestionIds.add(permissionId);
+              requestedPermission = true;
+              const { promise: acknowledged, resolve: acknowledge } = Promise.withResolvers();
+              session.pendingPermissions.set(permissionId, {
+                agentId: backingAgentId,
+                resolve: resolvePermission,
+                acknowledged,
+                acknowledge,
+                syntheticAskQuestion: true,
+                questions,
+                onResponse: async (response) => {
+                  const formattedReply = formatAskQuestionReply(questions, response);
+                  const handoff = { cancelSettled: Promise.withResolvers() };
+                  askQuestionHandoff = handoff;
+                  clearTimeout(stallTimer);
+                  stallTimer = null;
+                  resolvePermission(permissionId);
+                  if (typeof client.cancelAgent === 'function') {
+                    await bounded(() => client.cancelAgent(backingAgentId), 3_000).catch(() => {});
+                    const cancelWait = new AbortController();
+                    await Promise.race([
+                      handoff.cancelSettled.promise,
+                      delay(2_000, undefined, { signal: cancelWait.signal }).catch(() => {}),
+                    ]);
+                    cancelWait.abort();
+                  }
+                  if (done || session.canceledByUser) {
+                    if (askQuestionHandoff === handoff) askQuestionHandoff = null;
+                    return;
+                  }
+                  const nextMessageId = randomUUID();
+                  currentMessageId = nextMessageId;
+                  deliveryConfirmed = false;
+                  if (askQuestionHandoff === handoff) askQuestionHandoff = null;
+                  bumpStall();
+                  try {
+                    const receipt = await bounded(
+                      () => Promise.race([
+                        client.sendAgentMessage(backingAgentId, formattedReply, {
+                          sourceAgentId: session.frontAgentId ?? backingAgentId,
+                          messageId: nextMessageId,
+                        }),
+                        settled.promise,
+                      ]),
+                      DEFAULT_TIMEOUT_MS,
+                    );
+                    if (!done) deliveryConfirmed ||= receipt?.deliveryStatus !== 'queued';
+                  } catch (error) {
+                    sendError = `Prompt delivery was not acknowledged (${error.message})`;
+                    void reconcile();
+                    throw error;
+                  }
+                },
+              });
+              bumpStall();
+              emit({
+                type: 'session.permission',
+                sessionId: session.id,
+                request: {
+                  id: permissionId,
+                  name: 'ask_question',
+                  kind: 'question',
+                  title: 'Question',
+                  input: { questions },
+                },
+              });
+            };
+
             const handleStreamEvent = (ev) => {
               if (!ev || typeof ev !== 'object') return;
               if (ev.type === 'permission_requested') return requestPermission(ev.request);
@@ -1186,6 +1367,7 @@ export function createRouterEngine({
                     status: raw.status ?? 'running',
                     summary: summarizeToolCall(raw),
                   });
+                  bridgeAskQuestionToolCall(raw);
                 }
                 const mapped = mapStreamItemToProviderItem(backingAgentId, raw);
                 if (mapped?.type === 'assistant_message' && mapped.text) {
@@ -1206,6 +1388,10 @@ export function createRouterEngine({
                 return;
               }
               if (ev.type === 'turn_canceled') {
+                if (askQuestionHandoff && !session.canceledByUser) {
+                  askQuestionHandoff.cancelSettled.resolve();
+                  return;
+                }
                 finish({ status: 'canceled' });
                 return;
               }
@@ -1285,7 +1471,7 @@ export function createRouterEngine({
                   () => Promise.race([
                     client.sendAgentMessage(backingAgentId, promptText, {
                       sourceAgentId: session.frontAgentId ?? backingAgentId,
-                      messageId,
+                      messageId: currentMessageId,
                     }),
                     settled.promise,
                   ]),
@@ -1881,10 +2067,22 @@ export function createRouterEngine({
                 text: userText,
                 clientMessageId: input.prompt.clientMessageId,
               };
-              if (/^<paseo-system(?:>| version="1" kind="(?!user-message"))[\s\S]*\n<\/paseo-system>$/.test(userText)) {
+              const isSystemMessage = /^<paseo-system(?:>| version="1" kind="(?!user-message"))[\s\S]*\n<\/paseo-system>$/.test(userText);
+              if (isSystemMessage) {
                 emit({ type: 'timeline.item', sessionId: session.id, item: userItem });
               } else {
                 session.emitConversation(userItem);
+              }
+              if (
+                session.state.turnLedger.length === 0
+                && !session.state.titleSummarized
+                && !isSystemMessage
+                && session.frontAgentId
+                && userText
+              ) {
+                session.state.titleSummarized = true;
+                session.emitPersistence();
+                void summarizeAndApplySessionTitle(session, userText);
               }
               emit({ type: 'session.turn', sessionId: input.sessionId, turnId, state: 'started' });
               let finished = false;
@@ -1965,16 +2163,22 @@ export function createRouterEngine({
               if (pending.responding) throw new Error('An answer is already being sent for this permission request.');
               pending.responding = true;
               try {
-                const client = await getClient();
-                if (typeof client.respondToPermissionAndWait === 'function') {
-                  await client.respondToPermissionAndWait(pending.agentId, input.permissionId, input.response);
-                  pending.resolve(input.permissionId);
-                } else {
-                  await client.respondToPermission(pending.agentId, input.permissionId, input.response);
-                  await bounded(() => pending.acknowledged, DEFAULT_TIMEOUT_MS);
+                if (pending.syntheticAskQuestion) {
+                  await pending.onResponse(input.response);
+                  return;
                 }
-              } catch {
-                throw new Error('The backing agent did not confirm the permission response.');
+                try {
+                  const client = await getClient();
+                  if (typeof client.respondToPermissionAndWait === 'function') {
+                    await client.respondToPermissionAndWait(pending.agentId, input.permissionId, input.response);
+                    pending.resolve(input.permissionId);
+                  } else {
+                    await client.respondToPermission(pending.agentId, input.permissionId, input.response);
+                    await bounded(() => pending.acknowledged, DEFAULT_TIMEOUT_MS);
+                  }
+                } catch {
+                  throw new Error('The backing agent did not confirm the permission response.');
+                }
               } finally {
                 pending.responding = false;
               }
@@ -1988,6 +2192,13 @@ export function createRouterEngine({
                 session.turnAbort?.abort();
                 cancelCompaction(session.frontAgentId ?? session.id);
                 await session.activeBackingInterrupt?.();
+                for (const [id, req] of [...session.pendingPermissions]) {
+                  if (req.syntheticAskQuestion) {
+                    req.acknowledge();
+                    session.pendingPermissions.delete(id);
+                    emit({ type: 'session.permission_resolved', sessionId: session.id, permissionId: id });
+                  }
+                }
               }
               emit({ type: 'request.completed', requestId: input.requestId });
               return;

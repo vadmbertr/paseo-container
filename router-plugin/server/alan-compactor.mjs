@@ -6,7 +6,11 @@ import { ALAN_NON_CHAT_RE, compareTuples, normalizeAlanSlug, rankAlanMatch } fro
 export const DEFAULT_ALAN_BASE_URL = 'https://alan.univ-grenoble-alpes.fr/api/v1';
 const DEFAULT_DISCOVERY_TIMEOUT_MS = 5_000;
 const DEFAULT_COMPACT_TIMEOUT_MS = 25_000;
+const DEFAULT_TITLE_TIMEOUT_MS = 8_000;
+const TITLE_MAX_CHARS = 50;
 const CACHE_TTL_MS = 5 * 60_000;
+
+const FILLER_OPENER_RE = /^(?:(?:hey|hi|hello|yo)\b[\s,!.:;-]*|(?:please|pls)\b[\s,:-]*|(?:can|could|would|will)\s+you\b(?:\s+please)?[\s,:-]*|(?:help\s+me(?:\s+to)?)\b[\s,:-]*|(?:i\s+(?:need|want|would\s+like|'d\s+like)\s+(?:you\s+)?to)\b[\s,:-]*|(?:let's|lets)\b[\s,:-]*)/i;
 
 export const DEFAULT_COMPACTOR_CANDIDATES = [
   'alan/DeepSeek-V4.1-Flash',
@@ -351,6 +355,165 @@ async function readAlanStream(body, onProgress) {
     }
   }
   throw new Error('Alan compaction stream ended before completion');
+}
+
+function trimTitleAtWordBoundary(text, maxLen = TITLE_MAX_CHARS) {
+  const clean = text.replace(/\s+/g, ' ').trim();
+  if (!clean) return null;
+  if (clean.length <= maxLen) return clean.replace(/[,;:\-–—]+$/, '').trim() || clean;
+  const cut = clean.lastIndexOf(' ', maxLen);
+  const sliced = cut > 0 ? clean.slice(0, cut) : clean.slice(0, maxLen);
+  return sliced.replace(/[,;:\-–—]+$/, '').trim() || sliced.trim();
+}
+
+function sanitizeTitle(raw, maxLen = TITLE_MAX_CHARS) {
+  if (typeof raw !== 'string') return null;
+  const firstLine = raw
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find(Boolean);
+  if (!firstLine) return null;
+
+  let text = firstLine;
+  for (let i = 0; i < 4; i += 1) {
+    const prev = text;
+    text = text
+      .replace(/^#+\s*/, '')
+      .replace(/^[-*+>]\s+/, '')
+      .replace(/^["'`“”‘’*_\s]+/, '')
+      .replace(/["'`“”‘’*_\s]+$/, '')
+      .replace(/^(?:session\s+)?(?:title|heading)\s*:\s*/i, '')
+      .replace(/[.!?:;]+$/, '')
+      .trim();
+    if (text === prev) break;
+  }
+
+  text = text.replace(/\s+/g, ' ').trim();
+  if (!text) return null;
+  return trimTitleAtWordBoundary(text, maxLen);
+}
+
+export function deriveFallbackTitle(promptText) {
+  if (typeof promptText !== 'string') return null;
+  const lines = promptText
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (!lines.length) return null;
+
+  const stripMarkdownPrefix = (line) => {
+    let text = line;
+    for (let i = 0; i < 3; i += 1) {
+      const next = text
+        .replace(/^#+\s*/, '')
+        .replace(/^(?:[-*+>]|\d+[.)])\s+/, '')
+        .replace(/^["'`“”‘’]+/, '')
+        .replace(/["'`“”‘’]+$/, '')
+        .trim();
+      if (next === text) break;
+      text = next;
+    }
+    return text;
+  };
+
+  const stripFiller = (input) => {
+    let text = input;
+    for (let i = 0; i < 5; i += 1) {
+      const next = text.replace(FILLER_OPENER_RE, '').trim();
+      if (next === text) break;
+      text = next;
+    }
+    return text;
+  };
+
+  let candidate = '';
+  for (const rawLine of lines) {
+    const cleaned = stripMarkdownPrefix(rawLine);
+    if (!cleaned) continue;
+    const withoutFiller = stripFiller(cleaned);
+    if (withoutFiller) {
+      candidate = withoutFiller;
+      break;
+    }
+    if (!candidate) candidate = cleaned;
+  }
+  if (!candidate) return null;
+
+  const firstClause = candidate
+    .split(/(?<=[.!?])\s+|;\s+/)[0]
+    .replace(/\s+/g, ' ')
+    .replace(/[.!?:;,]+$/, '')
+    .trim();
+
+  const trimmed = trimTitleAtWordBoundary(firstClause || candidate, TITLE_MAX_CHARS);
+  if (!trimmed) return null;
+  return trimmed.charAt(0).toUpperCase() + trimmed.slice(1);
+}
+
+export async function summarizeSessionTitle(promptText, {
+  env = process.env,
+  fetchImpl = fetch,
+  cachePath,
+  preferences = DEFAULT_COMPACTOR_CANDIDATES,
+  timeoutMs = DEFAULT_TITLE_TIMEOUT_MS,
+  signal,
+} = {}) {
+  const fallback = deriveFallbackTitle(promptText);
+  if (!fallback) return null;
+
+  const apiKey = env.ALAN_API_KEY?.trim();
+  if (!apiKey || apiKey === 'replace_me') return fallback;
+
+  const baseURL = (env.ALAN_BASE_URL?.trim() || DEFAULT_ALAN_BASE_URL).replace(/\/+$/, '');
+  let ranked = [];
+  try {
+    const liveIds = await discoverAlanModelIds({
+      env,
+      fetchImpl,
+      ...(cachePath ? { cachePath } : {}),
+      timeoutMs: Math.min(timeoutMs, DEFAULT_DISCOVERY_TIMEOUT_MS),
+      signal,
+    });
+    ranked = rankAlanCompactorModels(liveIds, preferences ?? DEFAULT_COMPACTOR_CANDIDATES);
+  } catch {
+    return fallback;
+  }
+  if (!ranked.length) return fallback;
+
+  const systemPrompt =
+    'Write a concise 3 to 7 word title heading summarizing the user prompt. Output plain title text only: no quotes, no markdown, no prefixes like Title:, and no trailing punctuation.';
+
+  for (const modelId of ranked.slice(0, 3)) {
+    if (signal?.aborted) return fallback;
+    try {
+      const res = await fetchImpl(`${baseURL}/chat/completions`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          model: modelId,
+          temperature: 0.2,
+          max_tokens: 32,
+          messages: [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: promptText.trim().slice(0, 2_000) },
+          ],
+        }),
+        signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs),
+      });
+      if (!res.ok) continue;
+      const raw = (await res.json())?.choices?.[0]?.message?.content;
+      const title = sanitizeTitle(raw, TITLE_MAX_CHARS);
+      if (title) return title;
+    } catch {
+      if (signal?.aborted) return fallback;
+      // Try next Alan model.
+    }
+  }
+
+  return fallback;
 }
 
 export function resetAlanCacheForTest() {

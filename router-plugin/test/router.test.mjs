@@ -7,8 +7,10 @@ import { launchRole } from '../../router/paseo-role.mjs';
 import { runDoctor } from '../../router/paseo-router.mjs';
 import {
   compactSessionForHandover,
+  deriveFallbackTitle,
   rankAlanCompactorModels,
   resetAlanCacheForTest,
+  summarizeSessionTitle,
 } from '../server/alan-compactor.mjs';
 import { applyAntigravityXerjHint, ROUTER_FRONT_LABEL, ROUTER_ROLE_LABEL } from '../server/core.mjs';
 import { classifyFailure, parseRetryAfterMs } from '../server/errors.mjs';
@@ -1241,6 +1243,518 @@ test('core.mjs and daemon-client.mjs honor PASEO_BOX_CONFIG_DIR and PASEO_SERVER
       () => connectLocalPaseoClient({ env: { PASEO_SERVER_ENTRY: missingEntry }, timeoutMs: 500 }),
       /Could not connect to the local Paseo daemon/,
     );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('router bridges Antigravity ask_question tool calls into Paseo question permissions seamlessly', { timeout: 5_000 }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'paseo-ask-question-'));
+  try {
+    const routesPath = join(dir, 'routes.json');
+    await writeFile(routesPath, JSON.stringify({
+      router: { recovery: { stallTimeoutMs: 25 } },
+      roles: { orchestrator: { candidates: [{ provider: 'antigravity', model: 'gemini-4-neon' }] } },
+    }));
+
+    let timeline;
+    const sent = [];
+    let cancels = 0;
+    const client = {
+      async fetchAgent() { return { agent: { id: 'backing-agy', status: 'running', pendingPermissions: [] } }; },
+      subscribeAgentTimeline(id, listener) {
+        timeline = (event) => listener({ type: 'agent_stream', payload: { agentId: id, event } });
+        return Object.assign(() => {}, { ready: Promise.resolve() });
+      },
+      async cancelAgent(id) {
+        assert.equal(id, 'backing-agy');
+        cancels += 1;
+        queueMicrotask(() => timeline({ type: 'turn_canceled' }));
+      },
+      async sendAgentMessage(id, text) {
+        sent.push({ id, text });
+        if (sent.length === 1) {
+          queueMicrotask(() => {
+            const call = {
+              id: 'tc-1',
+              callId: 'call-q1',
+              type: 'tool_call',
+              name: 'ask_question',
+              status: 'running',
+              detail: {
+                type: 'unknown',
+                input: {
+                  questions: [
+                    { question: 'Which environment?', options: ['Staging', 'Production'], is_multi_select: false },
+                    { header: 'Features', question: 'Select modules', options: ['Auth', 'Billing'], is_multi_select: true },
+                  ],
+                },
+              },
+            };
+            timeline({ type: 'timeline', item: call });
+            // Duplicate running update for same callId should be deduplicated.
+            timeline({ type: 'timeline', item: call });
+          });
+        } else if (sent.length === 2) {
+          queueMicrotask(() => {
+            timeline({ type: 'timeline', item: { id: 'm-final', type: 'assistant_message', text: 'Proceeding with Staging and Auth.' } });
+            timeline({ type: 'turn_completed' });
+          });
+        }
+        return { deliveryStatus: 'delivered' };
+      },
+    };
+
+    const engine = createRouterEngine({ routesPath, connectClient: async () => ({ client }), discoverAlanFn: async () => [] });
+    try {
+      const conn = await engine.createRegistration().connect({ versions: [1], capabilities: [] });
+      const events = [];
+      const permReady = Promise.withResolvers();
+      const turnDone = Promise.withResolvers();
+      conn.onEvent((ev) => {
+        events.push(ev);
+        if (ev.type === 'session.permission') permReady.resolve(ev.request);
+        if (ev.type === 'session.turn' && ev.state !== 'started') turnDone.resolve(ev);
+      });
+
+      await conn.send({
+        type: 'session.open',
+        requestId: 'open-1',
+        sessionId: 'sess-agy',
+        config: { cwd: dir, env: { PASEO_AGENT_ID: 'front-agy' } },
+        persistence: { version: 1, data: { activeBackingAgentId: 'backing-agy', activeCandidate: { provider: 'antigravity', model: 'gemini-4-neon' } } },
+      });
+      await conn.send({
+        type: 'session.prompt',
+        sessionId: 'sess-agy',
+        prompt: { clientMessageId: 'p1', input: { type: 'message', content: [{ type: 'text', text: 'Deploy the app' }] } },
+      });
+
+      const req = await permReady.promise;
+      assert.equal(req.id, 'ask-question:call-q1');
+      assert.equal(req.name, 'ask_question');
+      assert.equal(req.kind, 'question');
+      assert.equal(req.title, 'Question');
+      assert.deepEqual(req.input.questions, [
+        { id: '0', header: 'Question 1', question: 'Which environment?', options: [{ label: 'Staging' }, { label: 'Production' }], multiSelect: false, allowOther: true },
+        { id: '1', header: 'Features', question: 'Select modules', options: [{ label: 'Auth' }, { label: 'Billing' }], multiSelect: true, allowOther: true },
+      ]);
+      // Only one permission emitted despite duplicate tool_call update.
+      assert.equal(events.filter((e) => e.type === 'session.permission').length, 1);
+
+      // Stall timer (25ms) must stay paused while waiting for user answer.
+      await new Promise((r) => setTimeout(r, 60));
+      assert.equal(events.filter((e) => e.type === 'session.turn').length, 1);
+
+      // Empty answer on allow rejects and keeps permission pending.
+      await assert.rejects(
+        conn.send({
+          type: 'session.permission',
+          sessionId: 'sess-agy',
+          permissionId: req.id,
+          response: { behavior: 'allow', updatedInput: { answers: {} } },
+        }),
+        /non-empty answer/i,
+      );
+      assert.equal(events.filter((e) => e.type === 'session.permission_resolved').length, 0);
+
+      // Valid answer cancels stuck tool call, delivers formatted reply to SAME backing agent, and completes turn.
+      await conn.send({
+        type: 'session.permission',
+        sessionId: 'sess-agy',
+        permissionId: req.id,
+        response: {
+          behavior: 'allow',
+          updatedInput: { answers: { 'Question 1': 'Staging', Features: 'Auth, Billing' } },
+        },
+      });
+
+      const terminal = await turnDone.promise;
+      assert.equal(terminal.state, 'completed');
+      assert.equal(cancels, 1);
+      assert.equal(sent.length, 2);
+      assert.equal(sent[1].id, 'backing-agy');
+      assert.equal(
+        sent[1].text,
+        'Answers to your questions:\n\nWhich environment?\nStaging\n\nSelect modules\nAuth, Billing',
+      );
+      assert.equal(events.filter((e) => e.type === 'session.permission_resolved' && e.permissionId === req.id).length, 1);
+    } finally {
+      await engine.close();
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('synthetic ask_question handles deny, self-completion, and session.interrupt cleanup', { timeout: 5_000 }, async () => {
+  for (const mode of ['deny', 'self-complete', 'interrupt']) {
+    const dir = await mkdtemp(join(tmpdir(), `paseo-ask-${mode}-`));
+    try {
+      const routesPath = join(dir, 'routes.json');
+      await writeFile(routesPath, JSON.stringify({
+        roles: { orchestrator: { candidates: [{ provider: 'antigravity', model: 'gemini-4-neon' }] } },
+      }));
+      let timeline;
+      const sent = [];
+      const client = {
+        async fetchAgent() { return { agent: { id: 'backing', status: 'running' } }; },
+        subscribeAgentTimeline(id, listener) {
+          timeline = (event) => listener({ type: 'agent_stream', payload: { agentId: id, event } });
+          return Object.assign(() => {}, { ready: Promise.resolve() });
+        },
+        async cancelAgent() {
+          queueMicrotask(() => timeline({ type: 'turn_canceled' }));
+        },
+        async sendAgentMessage(id, text) {
+          sent.push(text);
+          if (sent.length === 1) {
+            queueMicrotask(() => timeline({
+              type: 'timeline',
+              item: {
+                callId: 'c-1',
+                type: 'tool_call',
+                name: 'ask_question',
+                status: 'running',
+                detail: { type: 'unknown', input: { questions: [{ question: 'Continue?', options: ['Yes', 'No'] }] } },
+              },
+            }));
+          } else if (sent.length === 2) {
+            queueMicrotask(() => timeline({ type: 'turn_completed' }));
+          }
+          return { deliveryStatus: 'delivered' };
+        },
+      };
+      const engine = createRouterEngine({ routesPath, connectClient: async () => ({ client }), discoverAlanFn: async () => [] });
+      try {
+        const conn = await engine.createRegistration().connect({ versions: [1], capabilities: [] });
+        const events = [];
+        const permReady = Promise.withResolvers();
+        const turnDone = Promise.withResolvers();
+        conn.onEvent((ev) => {
+          events.push(ev);
+          if (ev.type === 'session.permission') permReady.resolve(ev.request);
+          if (ev.type === 'session.turn' && ev.state !== 'started') turnDone.resolve(ev);
+        });
+        await conn.send({
+          type: 'session.open',
+          requestId: 'open',
+          sessionId: 'sess',
+          config: { cwd: dir, env: { PASEO_AGENT_ID: 'front' } },
+          persistence: { version: 1, data: { activeBackingAgentId: 'backing', activeCandidate: { provider: 'antigravity', model: 'gemini-4-neon' } } },
+        });
+        await conn.send({
+          type: 'session.prompt',
+          sessionId: 'sess',
+          prompt: { clientMessageId: 'm1', input: { type: 'message', content: [{ type: 'text', text: 'Run' }] } },
+        });
+
+        const req = await permReady.promise;
+        if (mode === 'deny') {
+          await conn.send({
+            type: 'session.permission',
+            sessionId: 'sess',
+            permissionId: req.id,
+            response: { behavior: 'deny', message: 'Dismissed' },
+          });
+          assert.equal((await turnDone.promise).state, 'completed');
+          assert.equal(sent[1], 'The user dismissed the question without selecting an option.');
+        } else if (mode === 'self-complete') {
+          timeline({ type: 'timeline', item: { callId: 'c-1', type: 'tool_call', name: 'ask_question', status: 'completed' } });
+          timeline({ type: 'turn_completed' });
+          assert.equal((await turnDone.promise).state, 'completed');
+          assert.equal(sent.length, 1);
+        } else {
+          await conn.send({ type: 'session.interrupt', sessionId: 'sess', requestId: 'int-1' });
+          assert.equal((await turnDone.promise).state, 'canceled');
+        }
+        assert.equal(
+          events.filter((e) => e.type === 'session.permission_resolved' && e.permissionId === req.id).length,
+          1,
+          mode,
+        );
+      } finally {
+        await engine.close();
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test('deriveFallbackTitle and summarizeSessionTitle produce concise sanitized headings and fall back cleanly', async () => {
+  assert.equal(deriveFallbackTitle('   \n\t '), null);
+  assert.equal(
+    deriveFallbackTitle('### Please can you help me fix the auth timeout bug in src/auth.ts. Also check tests.'),
+    'Fix the auth timeout bug in src/auth.ts',
+  );
+  assert.equal(
+    deriveFallbackTitle('> I need you to refactor the router provider permission bridge so it handles Antigravity questions cleanly'),
+    'Refactor the router provider permission bridge so',
+  );
+  const longTitle = deriveFallbackTitle('Investigate memory leak in worker pool orchestration across multiple container instances');
+  assert.ok(longTitle.length <= 50);
+  assert.equal(longTitle, 'Investigate memory leak in worker pool');
+
+  // Alan path: sanitizes quotes, markdown, Title: prefix, trailing punctuation, and extra lines.
+  resetAlanCacheForTest();
+  const titleFromAlan = await summarizeSessionTitle('Please help me fix the login timeout bug in auth.ts', {
+    env: { ALAN_API_KEY: 'test-key' },
+    fetchImpl: async (url, init) => {
+      if (url.endsWith('/models')) return Response.json({ data: [{ id: 'gpt-oss-120b' }] });
+      const body = JSON.parse(init.body);
+      assert.equal(body.max_tokens, 32);
+      assert.equal(body.temperature, 0.2);
+      return Response.json({
+        choices: [{ message: { content: '  "Title: **Fix Login Timeout Bug**."\nSecond line ignored' } }],
+      });
+    },
+  });
+  assert.equal(titleFromAlan, 'Fix Login Timeout Bug');
+
+  // Missing or placeholder ALAN_API_KEY falls back without hitting network.
+  let fetchCalled = false;
+  const placeholderFallback = await summarizeSessionTitle('Could you add unit tests for the compactor?', {
+    env: { ALAN_API_KEY: 'replace_me' },
+    fetchImpl: async () => {
+      fetchCalled = true;
+      throw new Error('should not fetch');
+    },
+  });
+  assert.equal(fetchCalled, false);
+  assert.equal(placeholderFallback, 'Add unit tests for the compactor');
+
+  // Alan error or empty response falls back cleanly.
+  resetAlanCacheForTest();
+  const errorFallback = await summarizeSessionTitle('Help me debug docker mount permissions', {
+    env: { ALAN_API_KEY: 'test-key' },
+    fetchImpl: async (url) => {
+      if (url.endsWith('/models')) return Response.json({ data: [{ id: 'gpt-oss-120b' }] });
+      return { ok: false, status: 503 };
+    },
+  });
+  assert.equal(errorFallback, 'Debug docker mount permissions');
+});
+
+test('router summarizes first non-system user prompt asynchronously without blocking turn or overwriting manual rename', { timeout: 5_000 }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'paseo-title-sum-'));
+  try {
+    const routesPath = join(dir, 'routes.json');
+    await writeFile(routesPath, JSON.stringify({
+      roles: { orchestrator: { candidates: [{ provider: 'opencode', model: 'mistral/glm' }] } },
+    }));
+
+    // Scenario A: Auto-title prefix gets replaced asynchronously without blocking turn 1, and turn 2 does not re-run.
+    {
+      let timeline;
+      const updatedTitles = [];
+      const summarizeCalls = [];
+      const titleGate = Promise.withResolvers();
+      const updateApplied = Promise.withResolvers();
+      const firstPrompt = 'Please help me investigate why authentication sessions expire immediately after reload';
+      const client = {
+        async fetchAgent(id) {
+          if (id === 'front') {
+            return { agent: { id: 'front', title: 'Please help me investigate why authentication sessions expi…', status: 'idle' } };
+          }
+          return { agent: { id: 'backing', status: 'idle' } };
+        },
+        async updateAgent(id, updates) {
+          updatedTitles.push({ id, ...updates });
+          updateApplied.resolve();
+        },
+        subscribeAgentTimeline(id, listener) {
+          timeline = (event) => listener({ type: 'agent_stream', payload: { agentId: id, event } });
+          return Object.assign(() => {}, { ready: Promise.resolve() });
+        },
+        async sendAgentMessage() {
+          queueMicrotask(() => {
+            timeline({ type: 'timeline', item: { id: 'a', type: 'assistant_message', text: 'Ok' } });
+            timeline({ type: 'turn_completed' });
+          });
+          return { deliveryStatus: 'delivered' };
+        },
+      };
+      const engine = createRouterEngine({
+        routesPath,
+        connectClient: async () => ({ client }),
+        discoverAlanFn: async () => [],
+        summarizeTitle: async (text) => {
+          summarizeCalls.push(text);
+          await titleGate.promise;
+          return 'Fix Auth Session Expiry';
+        },
+      });
+      try {
+        const conn = await engine.createRegistration().connect({ versions: [1], capabilities: [] });
+        const events = [];
+        conn.onEvent((ev) => events.push(ev));
+        const waitTurn = () => new Promise((resolve) => {
+          const off = conn.onEvent((ev) => {
+            if (ev.type === 'session.turn' && ev.state !== 'started') {
+              off();
+              resolve(ev);
+            }
+          });
+        });
+
+        await conn.send({
+          type: 'session.open',
+          requestId: 'open',
+          sessionId: 'sess-a',
+          config: { cwd: dir, env: { PASEO_AGENT_ID: 'front' } },
+          persistence: { version: 1, data: { activeBackingAgentId: 'backing', activeCandidate: { provider: 'opencode', model: 'mistral/glm' } } },
+        });
+
+        const t1 = waitTurn();
+        await conn.send({
+          type: 'session.prompt',
+          sessionId: 'sess-a',
+          prompt: { clientMessageId: 'u1', input: { type: 'message', content: [{ type: 'text', text: firstPrompt }] } },
+        });
+        // Turn 1 finishes even while title summarization is still pending!
+        assert.equal((await t1).state, 'completed');
+        assert.equal(updatedTitles.length, 0);
+        const persisted = events.findLast((e) => e.type === 'session.persistence').persistence;
+        assert.equal(persisted.data.titleSummarized, true);
+
+        // Release async summarization and verify updateAgent is called.
+        titleGate.resolve();
+        await updateApplied.promise;
+        assert.deepEqual(updatedTitles, [{ id: 'front', name: 'Fix Auth Session Expiry' }]);
+        assert.equal(summarizeCalls.length, 1);
+
+        // Turn 2 must NOT re-trigger summarization.
+        const t2 = waitTurn();
+        await conn.send({
+          type: 'session.prompt',
+          sessionId: 'sess-a',
+          prompt: { clientMessageId: 'u2', input: { type: 'message', content: [{ type: 'text', text: 'Now add tests' }] } },
+        });
+        assert.equal((await t2).state, 'completed');
+        await new Promise((r) => setTimeout(r, 20));
+        assert.equal(summarizeCalls.length, 1);
+      } finally {
+        await engine.close();
+      }
+    }
+
+    // Scenario B: Manual user rename is preserved (never overwritten).
+    {
+      let timeline;
+      const updatedTitles = [];
+      const fetchedFront = Promise.withResolvers();
+      const client = {
+        async fetchAgent(id) {
+          if (id === 'front') {
+            fetchedFront.resolve();
+            return { agent: { id: 'front', title: 'My Custom Session Name', status: 'idle' } };
+          }
+          return { agent: { id: 'backing', status: 'idle' } };
+        },
+        async updateAgent(id, updates) {
+          updatedTitles.push({ id, ...updates });
+        },
+        subscribeAgentTimeline(id, listener) {
+          timeline = (event) => listener({ type: 'agent_stream', payload: { agentId: id, event } });
+          return Object.assign(() => {}, { ready: Promise.resolve() });
+        },
+        async sendAgentMessage() {
+          queueMicrotask(() => timeline({ type: 'turn_completed' }));
+          return { deliveryStatus: 'delivered' };
+        },
+      };
+      const engine = createRouterEngine({
+        routesPath,
+        connectClient: async () => ({ client }),
+        discoverAlanFn: async () => [],
+        summarizeTitle: async () => 'Auto Generated Title',
+      });
+      try {
+        const conn = await engine.createRegistration().connect({ versions: [1], capabilities: [] });
+        const t1 = new Promise((resolve) => {
+          const off = conn.onEvent((ev) => {
+            if (ev.type === 'session.turn' && ev.state !== 'started') {
+              off();
+              resolve(ev);
+            }
+          });
+        });
+        await conn.send({
+          type: 'session.open',
+          requestId: 'open',
+          sessionId: 'sess-b',
+          config: { cwd: dir, env: { PASEO_AGENT_ID: 'front' } },
+          persistence: { version: 1, data: { activeBackingAgentId: 'backing', activeCandidate: { provider: 'opencode', model: 'mistral/glm' } } },
+        });
+        await conn.send({
+          type: 'session.prompt',
+          sessionId: 'sess-b',
+          prompt: { clientMessageId: 'u1', input: { type: 'message', content: [{ type: 'text', text: 'Investigate caching bug' }] } },
+        });
+        assert.equal((await t1).state, 'completed');
+        await fetchedFront.promise;
+        await new Promise((r) => setTimeout(r, 20));
+        assert.deepEqual(updatedTitles, []);
+      } finally {
+        await engine.close();
+      }
+    }
+
+    // Scenario C: System messages never trigger title summarization.
+    {
+      let timeline;
+      const summarizeCalls = [];
+      const client = {
+        async fetchAgent() { return { agent: { id: 'backing', status: 'idle' } }; },
+        async updateAgent() {},
+        subscribeAgentTimeline(id, listener) {
+          timeline = (event) => listener({ type: 'agent_stream', payload: { agentId: id, event } });
+          return Object.assign(() => {}, { ready: Promise.resolve() });
+        },
+        async sendAgentMessage() {
+          queueMicrotask(() => timeline({ type: 'turn_completed' }));
+          return { deliveryStatus: 'delivered' };
+        },
+      };
+      const engine = createRouterEngine({
+        routesPath,
+        connectClient: async () => ({ client }),
+        discoverAlanFn: async () => [],
+        summarizeTitle: async (text) => {
+          summarizeCalls.push(text);
+          return 'Should Not Run';
+        },
+      });
+      try {
+        const conn = await engine.createRegistration().connect({ versions: [1], capabilities: [] });
+        const t1 = new Promise((resolve) => {
+          const off = conn.onEvent((ev) => {
+            if (ev.type === 'session.turn' && ev.state !== 'started') {
+              off();
+              resolve(ev);
+            }
+          });
+        });
+        await conn.send({
+          type: 'session.open',
+          requestId: 'open',
+          sessionId: 'sess-c',
+          config: { cwd: dir, env: { PASEO_AGENT_ID: 'front' } },
+          persistence: { version: 1, data: { activeBackingAgentId: 'backing', activeCandidate: { provider: 'opencode', model: 'mistral/glm' } } },
+        });
+        await conn.send({
+          type: 'session.prompt',
+          sessionId: 'sess-c',
+          prompt: { clientMessageId: 'sys-1', input: { type: 'message', content: [{ type: 'text', text: '<paseo-system version="1" kind="agent-message">\nNotice\n</paseo-system>' }] } },
+        });
+        assert.equal((await t1).state, 'completed');
+        await new Promise((r) => setTimeout(r, 20));
+        assert.equal(summarizeCalls.length, 0);
+      } finally {
+        await engine.close();
+      }
+    }
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
