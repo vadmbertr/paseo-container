@@ -993,6 +993,8 @@ for (const useLegacyPermission of [false, true]) {
     const response = { behavior: 'allow', updatedInput: { answers: [['custom text']] } };
     let timeline;
     let attempts = 0;
+    const confirming = Promise.withResolvers();
+    const confirmed = Promise.withResolvers();
     let released = 0;
     let legacy;
     const client = {
@@ -1009,6 +1011,8 @@ for (const useLegacyPermission of [false, true]) {
       async respondToPermissionAndWait(agentId, requestId, answer) {
         assert.deepEqual([agentId, requestId, answer], ['backing', 'question', response]);
         if (++attempts === 1) throw new Error('transport failed');
+        confirming.resolve();
+        await confirmed.promise;
         return { agentId, requestId, resolution: answer };
       },
     };
@@ -1049,12 +1053,29 @@ for (const useLegacyPermission of [false, true]) {
       const reply = { type: 'session.permission', sessionId: 'session', permissionId: 'question', response };
       await assert.rejects(conn.send(reply), /did not confirm/);
       assert.equal(events.filter(({ type }) => type === 'session.permission_resolved').length, 0);
-      await conn.send(reply);
+      const traces = () => events.filter(({ item }) => item?.id === 'question-answer:question');
+      assert.deepEqual(traces(), []);
+      const sending = conn.send(reply);
+      await confirming.promise;
+      assert.deepEqual(traces(), []);
+      confirmed.resolve();
+      await sending;
+      assert.deepEqual(traces().map(({ type, sessionId, item }) => ({ type, sessionId, item })), [{
+        type: 'timeline.item',
+        sessionId: 'session',
+        item: {
+          id: 'question-answer:question',
+          messageId: 'question-answer:question',
+          type: 'user_message',
+          text: 'Q: Choose\nA: custom text',
+        },
+      }]);
       assert.equal(events.filter(({ type }) => type === 'session.permission_resolved').length, 1);
       timeline({ type: 'turn_completed' });
       await done;
       assert.equal(released, useLegacyPermission ? 0 : 1);
       await assert.rejects(conn.send(reply), /no longer pending/);
+      assert.equal(traces().length, 1);
     } finally {
       await engine.close();
     }
@@ -1248,7 +1269,7 @@ test('core.mjs and daemon-client.mjs honor PASEO_BOX_CONFIG_DIR and PASEO_SERVER
   }
 });
 
-test('router bridges Antigravity ask_question tool calls into Paseo question permissions seamlessly', { timeout: 5_000 }, async () => {
+test('router bridges ask_question tool calls and persists the answer', { timeout: 5_000 }, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'paseo-ask-question-'));
   try {
     const routesPath = join(dir, 'routes.json');
@@ -1261,13 +1282,13 @@ test('router bridges Antigravity ask_question tool calls into Paseo question per
     const sent = [];
     let cancels = 0;
     const client = {
-      async fetchAgent() { return { agent: { id: 'backing-agy', status: 'running', pendingPermissions: [] } }; },
+      async fetchAgent() { return { agent: { id: 'backing', status: 'running', pendingPermissions: [] } }; },
       subscribeAgentTimeline(id, listener) {
         timeline = (event) => listener({ type: 'agent_stream', payload: { agentId: id, event } });
         return Object.assign(() => {}, { ready: Promise.resolve() });
       },
       async cancelAgent(id) {
-        assert.equal(id, 'backing-agy');
+        assert.equal(id, 'backing');
         cancels += 1;
         queueMicrotask(() => timeline({ type: 'turn_canceled' }));
       },
@@ -1305,7 +1326,12 @@ test('router bridges Antigravity ask_question tool calls into Paseo question per
       },
     };
 
-    const engine = createRouterEngine({ routesPath, connectClient: async () => ({ client }), discoverAlanFn: async () => [] });
+    const engine = createRouterEngine({
+      routesPath,
+      conversationDirectory: join(dir, 'conversation'),
+      connectClient: async () => ({ client }),
+      discoverAlanFn: async () => [],
+    });
     try {
       const conn = await engine.createRegistration().connect({ versions: [1], capabilities: [] });
       const events = [];
@@ -1320,17 +1346,18 @@ test('router bridges Antigravity ask_question tool calls into Paseo question per
       await conn.send({
         type: 'session.open',
         requestId: 'open-1',
-        sessionId: 'sess-agy',
-        config: { cwd: dir, env: { PASEO_AGENT_ID: 'front-agy' } },
-        persistence: { version: 1, data: { activeBackingAgentId: 'backing-agy', activeCandidate: { provider: 'antigravity', model: 'gemini-4-neon' } } },
+        sessionId: 'sess',
+        config: { cwd: dir, env: { PASEO_AGENT_ID: 'front' } },
+        persistence: { version: 1, data: { activeBackingAgentId: 'backing', activeCandidate: { provider: 'antigravity', model: 'gemini-4-neon' } } },
       });
       await conn.send({
         type: 'session.prompt',
-        sessionId: 'sess-agy',
+        sessionId: 'sess',
         prompt: { clientMessageId: 'p1', input: { type: 'message', content: [{ type: 'text', text: 'Deploy the app' }] } },
       });
 
       const req = await permReady.promise;
+      const traceId = `question-answer:${req.id}`;
       assert.equal(req.id, 'ask-question:call-q1');
       assert.equal(req.name, 'ask_question');
       assert.equal(req.kind, 'question');
@@ -1350,18 +1377,19 @@ test('router bridges Antigravity ask_question tool calls into Paseo question per
       await assert.rejects(
         conn.send({
           type: 'session.permission',
-          sessionId: 'sess-agy',
+          sessionId: 'sess',
           permissionId: req.id,
           response: { behavior: 'allow', updatedInput: { answers: {} } },
         }),
         /non-empty answer/i,
       );
       assert.equal(events.filter((e) => e.type === 'session.permission_resolved').length, 0);
+      assert.ok(!events.some(({ item }) => item?.id === traceId));
 
       // Valid answer cancels stuck tool call, delivers formatted reply to SAME backing agent, and completes turn.
       await conn.send({
         type: 'session.permission',
-        sessionId: 'sess-agy',
+        sessionId: 'sess',
         permissionId: req.id,
         response: {
           behavior: 'allow',
@@ -1373,12 +1401,33 @@ test('router bridges Antigravity ask_question tool calls into Paseo question per
       assert.equal(terminal.state, 'completed');
       assert.equal(cancels, 1);
       assert.equal(sent.length, 2);
-      assert.equal(sent[1].id, 'backing-agy');
+      assert.equal(sent[1].id, 'backing');
       assert.equal(
         sent[1].text,
         'Answers to your questions:\n\nWhich environment?\nStaging\n\nSelect modules\nAuth, Billing',
       );
       assert.equal(events.filter((e) => e.type === 'session.permission_resolved' && e.permissionId === req.id).length, 1);
+      const trace = {
+        id: traceId,
+        messageId: traceId,
+        type: 'user_message',
+        text: 'Q: Which environment?\nA: Staging\n\nQ: Select modules\nA: Auth, Billing',
+      };
+      assert.deepEqual(events.filter(({ item }) => item?.id === traceId).map(({ type, sessionId, item }) => ({
+        type, sessionId, item,
+      })), [{ type: 'timeline.item', sessionId: 'sess', item: trace }]);
+
+      await conn.send({ type: 'session.close', requestId: 'close', sessionId: 'sess' });
+      await conn.send({
+        type: 'session.open',
+        requestId: 'reopen',
+        sessionId: 'replayed',
+        history: 'replay',
+        config: { cwd: dir, env: { PASEO_AGENT_ID: 'front' } },
+      });
+      assert.deepEqual(events.filter(({ type, sessionId, item }) => (
+        type === 'timeline.item' && sessionId === 'replayed' && item.id === traceId
+      )).map(({ item }) => item), [trace]);
     } finally {
       await engine.close();
     }
@@ -1468,6 +1517,14 @@ test('synthetic ask_question handles deny, self-completion, and session.interrup
           await conn.send({ type: 'session.interrupt', sessionId: 'sess', requestId: 'int-1' });
           assert.equal((await turnDone.promise).state, 'canceled');
         }
+        assert.deepEqual(events.filter(({ type, sessionId, item }) => (
+          type === 'timeline.item' && sessionId === 'sess' && item.id === `question-answer:${req.id}`
+        )).map(({ item }) => item), mode === 'deny' ? [{
+          id: `question-answer:${req.id}`,
+          messageId: `question-answer:${req.id}`,
+          type: 'user_message',
+          text: 'Q: Continue?\nA: (Dismissed)',
+        }] : []);
         assert.equal(
           events.filter((e) => e.type === 'session.permission_resolved' && e.permissionId === req.id).length,
           1,

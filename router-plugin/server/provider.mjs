@@ -260,6 +260,26 @@ function extractAskQuestionAnswer(answers, q, idx) {
   return typeof val === 'string' ? val.trim() : '';
 }
 
+function formatQuestionTrace(questions, response) {
+  if (!questions?.length) return null;
+  if (response?.behavior === 'deny') {
+    return questions.map((q) => `Q: ${q.question}\nA: (Dismissed)`).join('\n\n');
+  }
+  if (response?.behavior !== 'allow') return null;
+  const answers = response.updatedInput?.answers;
+  return questions.map((q, idx) => {
+    const answer = extractAskQuestionAnswer(answers, q, idx);
+    return `Q: ${q.question}\nA: ${answer || '(No answer)'}`;
+  }).join('\n\n');
+}
+
+function emitQuestionTrace(session, permissionId, questions, response) {
+  const text = formatQuestionTrace(questions, response);
+  if (!text) return;
+  const id = `question-answer:${permissionId}`;
+  session.emitConversation({ id, messageId: id, type: 'user_message', text });
+}
+
 function formatAskQuestionReply(questions, response) {
   if (response?.behavior === 'deny') {
     return 'The user dismissed the question without selecting an option.';
@@ -1255,7 +1275,9 @@ export function createRouterEngine({
               if (done || !request?.id || session.pendingPermissions.has(request.id)) return;
               requestedPermission = true;
               const { promise: acknowledged, resolve: acknowledge } = Promise.withResolvers();
+              const questions = request.kind === 'question' ? normalizeAskQuestions(request.input?.questions) : [];
               session.pendingPermissions.set(request.id, {
+                ...(questions.length ? { questions } : {}),
                 agentId: backingAgentId, resolve: resolvePermission, acknowledged, acknowledge,
               });
               bumpStall();
@@ -1300,6 +1322,7 @@ export function createRouterEngine({
                   clearTimeout(stallTimer);
                   stallTimer = null;
                   resolvePermission(permissionId);
+                  emitQuestionTrace(session, permissionId, questions, response);
                   if (typeof client.cancelAgent === 'function') {
                     await bounded(() => client.cancelAgent(backingAgentId), 3_000).catch(() => {});
                     const cancelWait = new AbortController();
@@ -2179,6 +2202,7 @@ export function createRouterEngine({
                 } catch {
                   throw new Error('The backing agent did not confirm the permission response.');
                 }
+                emitQuestionTrace(session, input.permissionId, pending.questions, input.response);
               } finally {
                 pending.responding = false;
               }
